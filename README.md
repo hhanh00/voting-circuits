@@ -50,7 +50,7 @@ src/
 │   └── vote_commitment.rs        #   Vote commitment hash
 ├── shares_hash.rs                # Shares-hash gadget (shared by ZKP 2 & 3)
 │
-├── delegation/                   # ZKP #1 — Delegation circuit (K=14)
+├── delegation/                   # ZKP #1 — Delegation circuit (K=12)
 │   ├── circuit.rs                #   15-condition halo2 circuit
 │   ├── builder.rs                #   Multi-note bundle builder (up to 5 notes)
 │   ├── prove.rs                  #   Prove / verify helpers
@@ -58,14 +58,14 @@ src/
 │   ├── imt_circuit.rs            #   IMT non-membership proof gadget
 │   └── README.md                 #   Detailed specification
 │
-├── vote_proof/                   # ZKP #2 — Vote Proof circuit (K=13)
+├── vote_proof/                   # ZKP #2 — Vote Proof circuit (K=11)
 │   ├── circuit.rs                #   12-condition halo2 circuit
 │   ├── builder.rs                #   Builder producing VoteProofBundle
 │   ├── prove.rs                  #   Prove / verify helpers
 │   ├── authority_decrement.rs    #   Proposal-authority decrement gadget
 │   └── README.md                 #   Detailed specification
 │
-└── share_reveal/                 # ZKP #3 — Share Reveal circuit (K=11)
+└── share_reveal/                 # ZKP #3 — Share Reveal circuit (K=10)
     ├── circuit.rs                #   5-condition halo2 circuit
     ├── builder.rs                #   Builder
     └── prove.rs                  #   Prove / verify helpers
@@ -92,9 +92,9 @@ Reusable halo2 gadgets that appear in more than one circuit:
 
 | Circuit | K | Rows | Conditions | Spec |
 |---------|---|------|------------|------|
-| Delegation | 14 | 16 384 | 15 | [ZKP #1](https://valargroup.gitbook.io/shielded-vote-docs/zkp-specifications/zkp1-delegation-proof) |
-| Vote Proof | 13 | 8 192 | 12 | [ZKP #2](https://valargroup.gitbook.io/shielded-vote-docs/zkp-specifications/zkp2-vote-proof) |
-| Share Reveal | 11 | 2 048 | 5 | [ZKP #3](https://valargroup.gitbook.io/shielded-vote-docs/zkp-specifications/zkp3-vote-reveal-proof) |
+| Delegation | 12 | 4 096 | 15 | [ZKP #1](https://valargroup.gitbook.io/shielded-vote-docs/zkp-specifications/zkp1-delegation-proof) |
+| Vote Proof | 11 | 2 048 | 12 | [ZKP #2](https://valargroup.gitbook.io/shielded-vote-docs/zkp-specifications/zkp2-vote-proof) |
+| Share Reveal | 10 | 1 024 | 5 | [ZKP #3](https://valargroup.gitbook.io/shielded-vote-docs/zkp-specifications/zkp3-vote-reveal-proof) |
 
 ## Dependency on `orchard`
 
@@ -136,7 +136,13 @@ cargo test row_budget -- --ignored --nocapture
 cargo test cost_breakdown -- --ignored --nocapture
 ```
 
-The long tests are slow because they synthesize Halo 2 circuits and run `MockProver` verification over the configured `K` domain (`delegation` uses K=14, `vote_proof` K=13, and `share_reveal` K=11). Some gadget stress tests are also long-running because they repeat many `MockProver` checks, for example one K=12 shares-hash test runs 16 separate prover checks. The real proof roundtrip also performs proving-key/proof generation and verification, so it is intentionally outside the default unit-test path.
+The long tests are slow because they synthesize Halo 2 circuits and run
+`MockProver` verification over the configured `K` domain (`delegation` uses
+K=12, `vote_proof` uses K=11, and `share_reveal` uses K=10). Some gadget
+stress tests are also long-running because they repeat many `MockProver`
+checks, for example one K=12 shares-hash test runs 16 separate prover checks.
+The real proof roundtrip also performs proving-key/proof generation and
+verification, so it is intentionally outside the default unit-test path.
 
 ## Benchmarks
 

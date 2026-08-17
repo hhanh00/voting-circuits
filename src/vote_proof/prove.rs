@@ -1,7 +1,7 @@
 //! Real Halo2 prove/verify for the vote proof circuit (ZKP #2).
 //!
 //! Follows the same pattern as `delegation/prove.rs` but for the
-//! 12-condition vote proof circuit at K=13.
+//! 12-condition vote proof circuit at K=11.
 
 use std::{string::String, vec::Vec};
 
@@ -21,8 +21,8 @@ use crate::{
 // Cached params + keys
 // ================================================================
 
-// Keygen is deterministic and expensive (~30s on device). Compute once
-// per process and reuse for all subsequent proofs and verifications.
+// Keygen is deterministic and expensive. Compute it once per process and
+// reuse it for all subsequent proofs and verifications.
 pub type VoteProofKeys = (
     Params<EqAffine>,
     plonk::ProvingKey<EqAffine>,
@@ -90,8 +90,8 @@ pub fn vote_proof_proving_key(
 /// provides a circuit without all witnesses populated or an instance
 /// that Halo2 cannot prove against.
 ///
-/// **Expensive**: K=13 proof generation takes ~30-60 seconds in release mode.
-/// Params and keys are cached so only the first call pays keygen.
+/// **Expensive**: K=11 proof generation should run in release mode. Params and
+/// keys are cached so only the first call pays keygen.
 pub fn create_vote_proof(circuit: Circuit, instance: &Instance) -> Result<Vec<u8>, ProveError> {
     let (params, pk, _vk) = vote_proof_cached_keys()?;
 
@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "long-running K=13 proof keygen; run when touching vote proof creation"]
+    #[ignore = "long-running K=11 proof keygen; run when touching vote proof creation"]
     fn create_vote_proof_returns_err_for_missing_witnesses() {
         let instance = minimal_instance();
         let err = create_vote_proof(Circuit::default(), &instance).unwrap_err();
@@ -234,7 +234,7 @@ mod tests {
     // either the circuit shape changed (and the VK must be regenerated and
     // redistributed) or an unintended drift has been introduced.
     #[test]
-    #[ignore = "TODO(sean): runs K=13 keygen; run with `cargo test -- --ignored vk_fingerprint_unchanged`"]
+    #[ignore = "TODO(sean): runs K=11 keygen; run with `cargo test -- --ignored vk_fingerprint_unchanged`"]
     fn vk_fingerprint_unchanged() {
         let (_, _, vk) = vote_proof_cached_keys().expect("vote proof keys");
         let pinned = format!("{:?}", vk.pinned());
@@ -244,9 +244,9 @@ mod tests {
         let actual: &[u8] = fingerprint.as_bytes();
 
         let expected: [u8; 32] = [
-            0x07, 0xba, 0x1a, 0xe2, 0x3d, 0xcd, 0xeb, 0x3c, 0xdb, 0xa6, 0xf0, 0x96, 0x46, 0x9b,
-            0xd9, 0xdc, 0xaa, 0xbd, 0x9e, 0xa9, 0x3e, 0x2c, 0x48, 0xae, 0x71, 0xb2, 0x17, 0xaa,
-            0x15, 0xe8, 0x7e, 0xc0,
+            0xf0, 0x08, 0xc1, 0x1b, 0x2a, 0x25, 0x9c, 0xc1, 0x61, 0x48, 0xfe, 0x24, 0xd1, 0xd3,
+            0xd3, 0x1b, 0x69, 0x79, 0xfe, 0x14, 0x08, 0x5d, 0x54, 0x3b, 0x48, 0xca, 0xb6, 0xa5,
+            0x4d, 0x91, 0x96, 0x10,
         ];
 
         assert_eq!(

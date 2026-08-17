@@ -1,7 +1,7 @@
 //! Multi-note delegation bundle builder.
 //!
 //! Orchestrates the creation of a complete delegation proof:
-//! a single merged circuit proving all 15 conditions for up to
+//! a single merged circuit proving all 14 conditions for up to
 //! `circuit::MAX_REAL_NOTES` notes.
 //! Handles padding unused note slots with zero-value notes that still carry
 //! valid IMT non-membership proofs against the real tree root.
@@ -18,8 +18,8 @@ use orchard::{
     },
     keys::{FullViewingKey, Scope, SpendValidatingKey},
     note::{
-        commitment::ExtractedNoteCommitment, nullifier::Nullifier, AssetBase, Note, NoteVersion,
-        RandomSeed, Rho,
+        commitment::ExtractedNoteCommitment, nullifier::Nullifier, Note, NoteVersion, RandomSeed,
+        Rho,
     },
     spec::NonIdentityPallasPoint,
     tree::MerklePath,
@@ -37,6 +37,7 @@ use super::{
         NoteSlotWitness,
     },
     imt::{derive_nullifier_domain, gov_null_hash, ImtProofData, ImtProvider},
+    KEYSTONE_NOTE_VALUE,
 };
 use crate::{
     gadgets::elgamal::base_to_scalar, params::BALLOT_DIVISOR, protocol_hash::poseidon_hash_2,
@@ -104,7 +105,7 @@ pub struct RealNoteInput {
     pub scope: Scope,
 }
 
-/// Complete delegation bundle: a single circuit proving all 15 conditions.
+/// Complete delegation bundle: a single circuit proving all 14 conditions.
 #[derive(Debug)]
 pub struct DelegationBundle {
     /// The merged delegation circuit.
@@ -872,8 +873,7 @@ pub fn build_delegation_bundle(
             .ok_or(DelegationBuildError::InvalidPrecomputedRseed { location })?;
         Note::from_parts(
             sender_address,
-            NoteValue::from_raw(1),
-            AssetBase::zatoshi(),
+            NoteValue::from_raw(KEYSTONE_NOTE_VALUE),
             signed_rho,
             rseed,
             DELEGATION_NOTE_VERSION,
@@ -883,7 +883,7 @@ pub fn build_delegation_bundle(
     } else {
         Note::new(
             sender_address,
-            NoteValue::from_raw(1),
+            NoteValue::from_raw(KEYSTONE_NOTE_VALUE),
             signed_rho,
             DELEGATION_NOTE_VERSION,
             &mut *rng,
@@ -904,7 +904,6 @@ pub fn build_delegation_bundle(
         Note::from_parts(
             output_recipient,
             NoteValue::ZERO,
-            AssetBase::zatoshi(),
             output_rho,
             rseed,
             DELEGATION_NOTE_VERSION,
@@ -982,7 +981,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     /// Merged circuit K value.
-    const K: u32 = 14;
+    const K: u32 = circuit::K;
 
     #[derive(Debug)]
     struct RecordingImtProvider {
@@ -2012,6 +2011,15 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "long-running Halo2 circuit test; run with `cargo test -- --ignored`"]
+    fn test_five_real_notes_satisfy_circuit() {
+        // Exercise every note slot with a nonzero value so each slot's
+        // Merkle-root binding is checked by the circuit.
+        let bundle = build_bundle(&[2_500_000; 5], &[Scope::External; 5]);
+        verify_bundle(&bundle);
+    }
+
+    #[test]
     fn test_six_notes_error() {
         let mut rng = OsRng;
         let sk = SpendingKey::random(&mut rng);
@@ -2189,7 +2197,7 @@ mod tests {
         let rseed_signed = random_seed_for_rho(&signed_rho, &mut rng);
         let expected_signed_note = Note::from_parts(
             sender_address,
-            NoteValue::from_raw(1),
+            NoteValue::from_raw(KEYSTONE_NOTE_VALUE),
             signed_rho,
             rseed_signed,
             DELEGATION_NOTE_VERSION,

@@ -13,7 +13,7 @@
 //! `wallet → rk → nf_signed → rho_signed → van_comm` (binding) and the
 //! Ironwood Action shape mimicry that surrounds it.
 //!
-//! - **Condition 1**: Signed note commitment integrity.
+//! - **Condition 1**: Signed note commitment integrity and one-zatoshi value.
 //! - **Condition 2**: Nullifier integrity.
 //! - **Condition 3**: Rho binding — keystone rho = Poseidon(cmx_1..5, van_comm, vote_round_id).
 //! - **Condition 4**: Spend authority.
@@ -88,10 +88,11 @@ use super::{
         mul_chip::{MulChip, MulConfig, MulInstruction},
     },
     imt::{gov_auth_domain_tag, IMT_DEPTH},
+    KEYSTONE_NOTE_VALUE,
 };
 use crate::{
     gadgets::{address_ownership::prove_address_ownership, van_integrity},
-    params::BALLOT_DIVISOR,
+    params::{BALLOT_DIVISOR, RANGE_CHECK_WORD_BITS, SHARE_VALUE_BITS, SHARE_VALUE_RANGE_WORDS},
     protocol_hash::poseidon_hash_in_circuit,
 };
 
@@ -101,10 +102,19 @@ use crate::{
 
 /// Circuit size (2^K rows).
 ///
-/// K=14 (16,384 rows) fits all 15 conditions including 5 per-note slots
-/// with Sinsemilla NoteCommit, Merkle paths, IMT non-membership, and
-/// ECC operations.
-pub const K: u32 = 14;
+/// The Orchard Merkle paths distribute their levels across four shared
+/// advice-column lanes, and the IMT paths rotate across the same lanes. This
+/// fits all 14 conditions into K=12 (4,096 rows).
+pub const K: u32 = 12;
+
+/// Advice columns required by one Sinsemilla chip.
+const SINSEMILLA_ADVICE_COLUMNS: usize = 5;
+
+const BALLOT_REMAINDER_BITS: usize = 24;
+const BALLOT_REMAINDER_SHIFT: usize = SHARE_VALUE_BITS - BALLOT_REMAINDER_BITS;
+
+/// Dedicated column lanes shared by Orchard Merkle and IMT Poseidon paths.
+const MERKLE_LANES: usize = 4;
 
 pub(super) fn rcm_scalar_for_note_parts(
     version: NoteVersion,
@@ -117,9 +127,7 @@ pub(super) fn rcm_scalar_for_note_parts(
 ) -> pallas::Scalar {
     match version {
         NoteVersion::V2 => rseed.rcm_v2(rho).inner(),
-        NoteVersion::V3 | NoteVersion::V3ZSA => {
-            rseed.rcm_v3(rho, g_d, pk_d, value.inner(), &psi).inner()
-        }
+        NoteVersion::V3 => rseed.rcm_v3(rho, g_d, pk_d, value.inner(), &psi).inner(),
     }
 }
 
@@ -196,7 +204,7 @@ const MAX_PROPOSAL_AUTHORITY: u64 = 65535; // 2^16 - 1
 ///
 /// The proof always exposes five `gov_null` slots, padding unused positions
 /// with zero-value notes. Keeping the count fixed hides the real-note count
-/// within the 1..=5 bucket and keeps the delegation circuit within K=14 while
+/// within the 1..=5 bucket and keeps the delegation circuit within K=12 while
 /// leaving row-budget headroom for the IMT and NoteCommit paths.
 pub(super) const MAX_REAL_NOTES: usize = 5;
 
@@ -298,14 +306,14 @@ pub struct Config {
     // Range check configuration for the 10-bit lookup table.
     // Used in condition 8 (ballot scaling) to range-check nb_minus_one (30 bits
     // direct) and remainder (24 bits via shift-by-2^6 into 30-bit check).
-    range_check: LookupRangeCheckConfig<pallas::Base, 10>,
-    // Merkle config 1 — Sinsemilla-based Merkle path verification for condition 10.
-    // Paired with sinsemilla_config_1. Uses advices[..5].
-    merkle_config_1: MerkleConfig<OrchardHashDomains, OrchardCommitDomains, OrchardFixedBases>,
-    // Merkle config 2 — second Merkle chip for condition 10, paired with sinsemilla_config_2.
-    // Uses advices[5..]. Two configs are required because MerkleChip alternates between
-    // them at each tree level (even levels use config 1, odd levels use config 2).
-    merkle_config_2: MerkleConfig<OrchardHashDomains, OrchardCommitDomains, OrchardFixedBases>,
+    range_check: LookupRangeCheckConfig<pallas::Base, RANGE_CHECK_WORD_BITS>,
+    // Each path distributes its levels across the four Merkle chips, balancing
+    // work across their independent column lanes.
+    merkle_configs:
+        [MerkleConfig<OrchardHashDomains, OrchardCommitDomains, OrchardFixedBases>; MERKLE_LANES],
+    // All five IMT paths rotate their hash levels across the four dedicated
+    // Merkle advice lanes.
+    imt_poseidon_configs: [PoseidonConfig<pallas::Base, 3, 2>; MERKLE_LANES],
     // Per-note custom gate selector (conditions 10, 13).
     // Enforces: v * (root - nc_root) = 0 (Merkle check, skipped for v=0 dummy notes),
     // imt_root = nf_imt_root.
@@ -362,19 +370,14 @@ impl Config {
         NoteCommitChip::construct(self.new_note_commit_config.clone())
     }
 
-    fn merkle_chip_1(
+    fn merkle_chips(
         &self,
-    ) -> MerkleChip<OrchardHashDomains, OrchardCommitDomains, OrchardFixedBases> {
-        MerkleChip::construct(self.merkle_config_1.clone())
+    ) -> [MerkleChip<OrchardHashDomains, OrchardCommitDomains, OrchardFixedBases>; MERKLE_LANES]
+    {
+        core::array::from_fn(|lane| MerkleChip::construct(self.merkle_configs[lane].clone()))
     }
 
-    fn merkle_chip_2(
-        &self,
-    ) -> MerkleChip<OrchardHashDomains, OrchardCommitDomains, OrchardFixedBases> {
-        MerkleChip::construct(self.merkle_config_2.clone())
-    }
-
-    fn range_check_config(&self) -> LookupRangeCheckConfig<pallas::Base, 10> {
+    fn range_check_config(&self) -> LookupRangeCheckConfig<pallas::Base, RANGE_CHECK_WORD_BITS> {
         self.range_check
     }
 }
@@ -409,7 +412,7 @@ pub(super) struct NoteSlotWitness {
 
 /// The Delegation circuit.
 ///
-/// Proves all 15 conditions of the delegation ZKP (see README for details).
+/// Proves all 14 conditions of the delegation ZKP (see README for details).
 #[derive(Clone, Debug, Default)]
 pub struct Circuit {
     // Signed note witnesses (conditions 1–5).
@@ -529,21 +532,19 @@ impl plonk::Circuit<pallas::Base> for Circuit {
     fn configure(meta: &mut plonk::ConstraintSystem<pallas::Base>) -> Self::Config {
         // ── Column declarations ──────────────────────────────────────────
 
-        // 10 advice columns — the minimum budget that satisfies every sub-chip
-        // simultaneously when their column ranges are overlapped:
+        // 10 shared advice columns satisfy every non-Merkle sub-chip when their
+        // column ranges are overlapped:
         //
         //   EccChip               advices[0..10]  (needs all 10)
-        //   Sinsemilla/Merkle #1  advices[0..5] + advices[6] as witness
-        //   Sinsemilla/Merkle #2  advices[5..10] + advices[7] as witness
+        //   Sinsemilla #1         advices[0..5] + advices[6] as witness
+        //   Sinsemilla #2         advices[5..10] + advices[7] as witness
         //   PoseidonChip          advices[5..9]   (partial-sbox + state)
         //   AddChip / MulChip     advices[6..9]
         //   LookupRangeCheck      advices[9]
         //
-        // The two Sinsemilla pairs intentionally share advices[5..7]; each pair's
-        // gates are gated by their own selectors and are never active on the same
-        // rows, so the overlap is safe. Without it we would need 12 columns. EccChip
-        // is the widest consumer and already requires 10, so everything else fits
-        // within that budget. This matches the upstream Orchard column count.
+        // The two shared Sinsemilla chips intentionally overlap advices[5..7].
+        // They serve NoteCommit and CommitIvk; Orchard Merkle paths use the
+        // dedicated columns declared below.
         let advices = [
             meta.advice_column(),
             meta.advice_column(),
@@ -582,6 +583,15 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         ];
         let rc_a = lagrange_coeffs[2..5].try_into().unwrap();
         let rc_b = lagrange_coeffs[5..8].try_into().unwrap();
+
+        // Independent lanes shared by all Orchard Merkle paths. Each chip has
+        // its own advice and fixed-y column.
+        let merkle_advices: [[Column<Advice>; SINSEMILLA_ADVICE_COLUMNS]; MERKLE_LANES] =
+            core::array::from_fn(|_| core::array::from_fn(|_| meta.advice_column()));
+        let merkle_fixed_y_q: [Column<plonk::Fixed>; MERKLE_LANES] =
+            core::array::from_fn(|_| meta.fixed_column());
+        let imt_poseidon_round_constants: [[Column<plonk::Fixed>; 6]; MERKLE_LANES] =
+            core::array::from_fn(|_| core::array::from_fn(|_| meta.fixed_column()));
 
         // ── Column properties ────────────────────────────────────────────
 
@@ -668,10 +678,8 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             rc_b,
         );
 
-        // Two Sinsemilla + Merkle chip pairs. NoteCommit internally needs two
-        // Sinsemilla instances (one per hash), so we can't reuse a single config.
-        // The Merkle chips alternate between the two at each tree level
-        // (even levels use pair 1, odd levels use pair 2) for the same reason.
+        // Two shared Sinsemilla chips. NoteCommit internally needs two
+        // instances (one per hash), so we can't reuse a single config.
         //
         // Column layout:
         //   Pair 1: main = advices[0..5], witness = advices[6]
@@ -681,12 +689,12 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         // column count at 10 (matching upstream Orchard). This is safe because
         // each pair's gates are gated by their own selectors, and the two chips
         // are never assigned to the same rows.
-        let configure_sinsemilla_merkle =
+        let configure_sinsemilla =
             |meta: &mut plonk::ConstraintSystem<pallas::Base>,
              advice_cols: [Column<Advice>; 5],
              witness_col: Column<Advice>,
              lagrange_col: Column<plonk::Fixed>| {
-                let sinsemilla = SinsemillaChip::configure(
+                SinsemillaChip::configure(
                     meta,
                     advice_cols,
                     witness_col,
@@ -694,23 +702,41 @@ impl plonk::Circuit<pallas::Base> for Circuit {
                     lookup,
                     range_check,
                     false,
-                );
-                let merkle = MerkleChip::configure(meta, sinsemilla.clone());
-                (sinsemilla, merkle)
+                )
             };
 
-        let (sinsemilla_config_1, merkle_config_1) = configure_sinsemilla_merkle(
+        let sinsemilla_config_1 = configure_sinsemilla(
             meta,
             advices[..5].try_into().unwrap(),
             advices[6],
             lagrange_coeffs[0],
         );
-        let (sinsemilla_config_2, merkle_config_2) = configure_sinsemilla_merkle(
+        let sinsemilla_config_2 = configure_sinsemilla(
             meta,
             advices[5..].try_into().unwrap(),
             advices[7],
             lagrange_coeffs[1],
         );
+
+        let merkle_configs = core::array::from_fn(|lane| {
+            let sinsemilla = configure_sinsemilla(
+                meta,
+                merkle_advices[lane],
+                merkle_advices[lane][2],
+                merkle_fixed_y_q[lane],
+            );
+            MerkleChip::configure(meta, sinsemilla)
+        });
+
+        let imt_poseidon_configs = core::array::from_fn(|lane| {
+            PoseidonChip::configure::<poseidon::P128Pow5T3>(
+                meta,
+                merkle_advices[lane][..3].try_into().unwrap(),
+                merkle_advices[lane][3],
+                imt_poseidon_round_constants[lane][..3].try_into().unwrap(),
+                imt_poseidon_round_constants[lane][3..].try_into().unwrap(),
+            )
+        });
 
         // Configuration to handle decomposition and canonicity checking for CommitIvk.
         let commit_ivk_config = CommitIvkChip::configure(meta, advices);
@@ -718,7 +744,6 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         // Configuration for decomposition and canonicity checking for the signed note's NoteCommit.
         let signed_note_commit_config =
             NoteCommitChip::configure(meta, advices, sinsemilla_config_1.clone());
-
         // Configuration for decomposition and canonicity checking for the output note's NoteCommit.
         let new_note_commit_config =
             NoteCommitChip::configure(meta, advices, sinsemilla_config_2.clone());
@@ -736,8 +761,8 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             signed_note_commit_config,
             new_note_commit_config,
             range_check,
-            merkle_config_1,
-            merkle_config_2,
+            merkle_configs,
+            imt_poseidon_configs,
             q_per_note,
             q_scope_select,
             imt_config,
@@ -946,12 +971,14 @@ impl plonk::Circuit<pallas::Base> for Circuit {
 
         // ---------------------------------------------------------------
         // Condition 1: Signed note commitment integrity.
-        // NoteCommit_rcm_signed(g_d_signed, pk_d_signed, 0, rho_signed, psi_signed) = cm_signed
+        // NoteCommit_rcm_signed(g_d_signed, pk_d_signed, v_signed,
+        //                       rho_signed, psi_signed) = cm_signed,
+        // where v_signed = 1.
         // ---------------------------------------------------------------
 
         // signed note commitment integrity.
-        // NoteCommit_rcm_signed(repr(g_d_signed), repr(pk_d_signed), 0,
-        //                        rho_signed, psi_signed) = cm_signed
+        // NoteCommit_rcm_signed(repr(g_d_signed), repr(pk_d_signed),
+        //                        v_signed, rho_signed, psi_signed) = cm_signed
         // No null option: the signed note must have a valid commitment.
         {
             // Re-witness pk_d_signed for NoteCommit (need inner() from the constrained point).
@@ -976,22 +1003,24 @@ impl plonk::Circuit<pallas::Base> for Circuit {
                 self.rcm_signed.as_ref().copied(),
             )?;
 
-            // The keystone note's value is 1 zatoshi by convention, so Keystone-class
-            // hardware wallets render the wrapping Ironwood Action for user approval.
-            // This is not an independent circuit-level value check: nf_signed is a
-            // public input supplied by the same host that computes it from v_signed.
-            // The load-bearing check is the wallet UI and user approval of "1 zat";
-            // zero-value spends are not rendered by Keystone. See `delegation/README.md`
-            // ("Integration: the Keystone (signed) note is synthetic").
-            let v_signed = assign_free_advice(
-                layouter.namespace(|| "v_signed = 1"),
-                config.advices[0],
-                Value::known(NoteValue::from_raw(1)),
+            // NoteCommit consumes a typed advice cell for the value. Load the
+            // protocol constant through a fixed column so an adversarial prover
+            // cannot substitute another value.
+            let v_signed = layouter.assign_region(
+                || "v_signed = 1",
+                |mut region| {
+                    region.assign_advice_from_constant(
+                        || "v_signed",
+                        config.advices[0],
+                        0,
+                        NoteValue::from_raw(KEYSTONE_NOTE_VALUE),
+                    )
+                },
             )?;
 
             // Compute NoteCommit from witness data.
             let derived_cm_signed = note_commit(
-                layouter.namespace(|| "NoteCommit_rcm_signed(g_d, pk_d, 1, rho, psi)"),
+                layouter.namespace(|| "NoteCommit_rcm_signed(g_d, pk_d, v, rho, psi)"),
                 config.sinsemilla_chip_1(),
                 config.ecc_chip(),
                 config.note_commit_chip_signed(),
@@ -1117,7 +1146,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         )?;
 
         // ---------------------------------------------------------------
-        // Conditions 9–15: prove ownership and unspentness of each delegated note.
+        // Conditions 9–14: prove ownership and unspentness of each delegated note.
         // ---------------------------------------------------------------
 
         // For each of the 5 note slots, synthesize_note_slot proves:
@@ -1126,7 +1155,6 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         //   - The note belongs to my key (cond 11)
         //   - The note's nullifier is NOT in the spent-nullifier IMT (cond 12-13)
         //   - A governance nullifier is correctly derived for this note (cond 14)
-        //   - Padded (unused) slots have zero value (cond 15)
         //
         // Returns three values per slot for use in the global conditions that follow:
         //   cmx_i      — hashed into rho_signed (condition 3)
@@ -1400,20 +1428,25 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             // 24 is not a multiple of 10, so we multiply by 2^(30-24) = 2^6 = 64
             // and range-check the shifted value to 30 bits (3 words × 10 bits).
             // If remainder >= 2^24, then remainder * 64 >= 2^30, failing the check.
-            let shift_6 = assign_constant(
-                layouter.namespace(|| "2^6 shift constant"),
+            let remainder_shift = assign_constant(
+                layouter.namespace(|| format!("2^{BALLOT_REMAINDER_SHIFT} shift constant")),
                 config.advices[0],
-                pallas::Base::from(1u64 << 6),
+                pallas::Base::from(1u64 << BALLOT_REMAINDER_SHIFT),
             )?;
             let remainder_shifted = config.mul_chip().mul(
-                layouter.namespace(|| "remainder * 2^6"),
+                layouter.namespace(|| format!("remainder * 2^{BALLOT_REMAINDER_SHIFT}")),
                 &remainder,
-                &shift_6,
+                &remainder_shift,
             )?;
             config.range_check_config().copy_check(
-                layouter.namespace(|| "remainder * 2^6 < 2^30 (i.e. remainder < 2^24)"),
+                layouter.namespace(|| {
+                    format!(
+                        "remainder * 2^{BALLOT_REMAINDER_SHIFT} < 2^{SHARE_VALUE_BITS} \
+                         (i.e. remainder < 2^{BALLOT_REMAINDER_BITS})"
+                    )
+                }),
                 remainder_shifted,
-                3,    // num_words: 3 * 10 = 30 bits
+                SHARE_VALUE_RANGE_WORDS,
                 true, // strict: running sum terminates at 0
             )?;
 
@@ -1448,9 +1481,9 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             )?;
 
             config.range_check_config().copy_check(
-                layouter.namespace(|| "nb_minus_one < 2^30"),
+                layouter.namespace(|| format!("nb_minus_one < 2^{SHARE_VALUE_BITS}")),
                 nb_minus_one,
-                3,    // num_words: 3 * 10 = 30 bits
+                SHARE_VALUE_RANGE_WORDS,
                 true, // strict: running sum terminates at 0
             )?;
 
@@ -1772,7 +1805,7 @@ fn synthesize_note_slot(
             .path
             .map(|typed_path| typed_path.map(|node| node.inner()));
         let merkle_inputs = GadgetMerklePath::construct(
-            [config.merkle_chip_1(), config.merkle_chip_2()],
+            config.merkle_chips(),
             OrchardHashDomains::MerkleCrh,
             note.pos,
             path,
@@ -1789,7 +1822,7 @@ fn synthesize_note_slot(
 
     let imt_root = synthesize_imt_non_membership(
         &config.imt_config,
-        &config.poseidon_config,
+        &config.imt_poseidon_configs,
         &config.ecc_config,
         layouter,
         note.imt_nf_bounds,
@@ -2036,7 +2069,10 @@ mod tests {
     }
 
     /// Build a valid merged circuit with 1 real note + 4 padded notes.
-    fn make_test_data_with_alpha(alpha_override: Option<pallas::Scalar>) -> TestData {
+    fn make_test_data_with_overrides(
+        alpha_override: Option<pallas::Scalar>,
+        signed_value: NoteValue,
+    ) -> TestData {
         let mut rng = OsRng;
 
         let sk = SpendingKey::random(&mut rng);
@@ -2170,11 +2206,11 @@ mod tests {
             vote_round_id,
         );
 
-        // Create signed note with this rho (value = 1 per ZIP §Dummy Signed Note).
+        // Create the signed note with this rho.
         let sender_address = fvk.address_at(0u32, Scope::External);
         let signed_note = Note::new(
             sender_address,
-            NoteValue::from_raw(1),
+            signed_value,
             Rho::from_nf_old(Nullifier::from_inner(rho)),
             NoteVersion::V3,
             &mut rng,
@@ -2230,6 +2266,14 @@ mod tests {
         }
     }
 
+    fn make_test_data_with_alpha(alpha_override: Option<pallas::Scalar>) -> TestData {
+        make_test_data_with_overrides(alpha_override, NoteValue::from_raw(KEYSTONE_NOTE_VALUE))
+    }
+
+    fn make_test_data_with_signed_value(signed_value: NoteValue) -> TestData {
+        make_test_data_with_overrides(None, signed_value)
+    }
+
     fn make_test_data() -> TestData {
         make_test_data_with_alpha(None)
     }
@@ -2246,6 +2290,30 @@ mod tests {
 
         let prover = MockProver::run(K, &t.circuit, vec![pi]).unwrap();
         assert_eq!(prover.verify(), Ok(()));
+    }
+
+    /// A fully consistent zero-valued keystone note must still be rejected so
+    /// the authorization cannot be hidden by a hardware wallet's UI.
+    #[test]
+    #[ignore = "long-running Halo2 circuit test; run with `cargo test -- --ignored`"]
+    fn signed_value_zero_fails() {
+        let t = make_test_data_with_signed_value(NoteValue::ZERO);
+        let pi = t.instance.to_halo2_instance();
+
+        let prover = MockProver::run(K, &t.circuit, vec![pi]).unwrap();
+        assert_rejects(prover);
+    }
+
+    /// The proof relation requires exactly one zatoshi, not merely a nonzero
+    /// value.
+    #[test]
+    #[ignore = "long-running Halo2 circuit test; run with `cargo test -- --ignored`"]
+    fn signed_value_above_one_fails() {
+        let t = make_test_data_with_signed_value(NoteValue::from_raw(2));
+        let pi = t.instance.to_halo2_instance();
+
+        let prover = MockProver::run(K, &t.circuit, vec![pi]).unwrap();
+        assert_rejects(prover);
     }
 
     /// Documents the current upstream-compatible spend-authority relation:
