@@ -18,8 +18,8 @@ use orchard::{
     },
     keys::{FullViewingKey, Scope, SpendValidatingKey},
     note::{
-        commitment::ExtractedNoteCommitment, nullifier::Nullifier, Note, NoteVersion, RandomSeed,
-        Rho,
+        commitment::ExtractedNoteCommitment, nullifier::Nullifier, AssetBase, Note, NoteVersion,
+        RandomSeed, Rho,
     },
     spec::NonIdentityPallasPoint,
     tree::MerklePath,
@@ -874,6 +874,7 @@ pub fn build_delegation_bundle(
         Note::from_parts(
             sender_address,
             NoteValue::from_raw(KEYSTONE_NOTE_VALUE),
+            AssetBase::zatoshi(),
             signed_rho,
             rseed,
             DELEGATION_NOTE_VERSION,
@@ -904,6 +905,7 @@ pub fn build_delegation_bundle(
         Note::from_parts(
             output_recipient,
             NoteValue::ZERO,
+            AssetBase::zatoshi(),
             output_rho,
             rseed,
             DELEGATION_NOTE_VERSION,
