@@ -130,7 +130,9 @@ pub(super) fn rcm_scalar_for_note_parts(
 ) -> pallas::Scalar {
     match version {
         NoteVersion::V2 => rseed.rcm_v2(rho).inner(),
-        NoteVersion::V3 => rseed.rcm_v3(rho, g_d, pk_d, value.inner(), &psi).inner(),
+        NoteVersion::V3 | NoteVersion::V3ZSA => {
+            rseed.rcm_v3(rho, g_d, pk_d, value.inner(), &psi).inner()
+        }
     }
 }
 
