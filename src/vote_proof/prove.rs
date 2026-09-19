@@ -5,7 +5,7 @@
 
 use std::{string::String, vec::Vec};
 
-use halo2_proofs::{
+use voting_crypto_deps::halo2_proofs::{
     pasta::EqAffine,
     plonk::{self, keygen_pk, keygen_vk},
     poly::commitment::Params,
@@ -52,9 +52,54 @@ pub fn vote_proof_cached_keys() -> Result<&'static VoteProofKeys, ProveError> {
 /// Warm the process-lifetime vote proof params/proving-key cache.
 ///
 /// This lets callers pay deterministic keygen before the first user-visible
-/// proof generation or verification path needs the params and keys.
+/// proof generation or verification path needs the params and keys. It also arms
+/// the prepared commitment tables through [`prepare_vote_proof_proving`]: a
+/// long-lived prover can use those tables on supported pool widths. Verifiers
+/// can use the cached-key accessor directly to avoid preparation costs.
 pub fn warm_vote_proof_keys() -> Result<(), ProveError> {
-    vote_proof_cached_keys().map(|_| ())
+    prepare_vote_proof_proving().map(|_| ())
+}
+
+/// Arm the prepared commitment tables over this circuit's SRS.
+///
+/// On Zakura, `Params::prepare_commitments` builds
+/// fixed-base tables that the prover's polynomial commitments then evaluate
+/// through. Key generation does not build them: it precomputes the
+/// polynomial-side data (fixed cosets, FFT twiddles, quotient plans) and
+/// stops there.
+///
+/// Call this once from a long-lived prover, off the proving critical path —
+/// [`warm_vote_proof_keys`] already does, so callers that warm need not call it
+/// separately. Preparation is idempotent and single-flighted; concurrent
+/// callers share one attempt. Do not fan it out across a worker pool, which
+/// would occupy the workers its own internal parallelism wants.
+///
+/// # Cost
+///
+/// Preparation retains fixed-base tables that scale with `2^K`. Measured for
+/// the `K = 12` delegation circuit (`benches/delegation.rs`): 26,426.91 KiB,
+/// against a proving key that is already 154,706 KiB. This circuit is
+/// `K = 11`.
+///
+/// # When it pays off
+///
+/// halo2 routes through the prepared tables only on pools of at most eight
+/// effective threads (ten for `K = 11` on AArch64 macOS); past that the
+/// unprepared planner out-scales them and halo2 falls back on its own. So
+/// proving gains depend on the circuit and host. Warming still pays table
+/// construction time and retains memory on wide pools and verifier-only
+/// callers, even when the large tables are not used.
+///
+/// # Returns
+///
+/// Whether the tables were actually built and cached. `false` means arming
+/// was a no-op (no prepared backend, or the backend declined) and proving
+/// simply keeps its unprepared path; it is not an error, and unlike a key
+/// generation failure it is never memoized as one. With the LRZ backend,
+/// this warms the keys and returns `Ok(false)` without building tables.
+pub fn prepare_vote_proof_proving() -> Result<bool, ProveError> {
+    vote_proof_cached_keys()
+        .map(|(params, _pk, _vk)| crate::prove_error::prepare_commitments(params))
 }
 
 // ================================================================
@@ -131,7 +176,7 @@ pub fn create_vote_proof(circuit: Circuit, instance: &Instance) -> Result<Vec<u8
 ///
 /// - `instance.proposal_id` — must be in the active proposal set for
 ///   `voting_round_id`. The circuit only constrains this to the authority
-///   bit-index range `[1, 15]`; it does not know whether the proposal exists
+///   bit-index range `[1, 50]`; it does not know whether the proposal exists
 ///   or is open.
 /// - `instance.voting_round_id` — must come from the same governance
 ///   announcement as `proposal_id`, and must identify the active voting round
@@ -172,10 +217,10 @@ pub fn verify_vote_proof(proof: &[u8], instance: &Instance) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ff::PrimeField;
     use crate::ProveError;
-    use halo2_proofs::plonk;
-    use pasta_curves::group::ff::PrimeField;
-    use pasta_curves::pallas;
+    use voting_crypto_deps::halo2_proofs::plonk;
+    use voting_crypto_deps::pasta_curves::pallas;
 
     fn serialize_instance(instance: &Instance) -> Vec<u8> {
         instance
@@ -244,9 +289,9 @@ mod tests {
         let actual: &[u8] = fingerprint.as_bytes();
 
         let expected: [u8; 32] = [
-            0xf0, 0x08, 0xc1, 0x1b, 0x2a, 0x25, 0x9c, 0xc1, 0x61, 0x48, 0xfe, 0x24, 0xd1, 0xd3,
-            0xd3, 0x1b, 0x69, 0x79, 0xfe, 0x14, 0x08, 0x5d, 0x54, 0x3b, 0x48, 0xca, 0xb6, 0xa5,
-            0x4d, 0x91, 0x96, 0x10,
+            0x95, 0xd9, 0xd9, 0x7b, 0x08, 0x18, 0xff, 0xe3, 0xf3, 0x55, 0xbf, 0x06, 0x56, 0xae,
+            0xd1, 0x54, 0xdb, 0xbf, 0xfd, 0x9b, 0xfd, 0xe4, 0x15, 0x87, 0x66, 0xaa, 0xc0, 0xbc,
+            0x49, 0x77, 0x59, 0x5d,
         ];
 
         assert_eq!(
@@ -261,31 +306,97 @@ mod tests {
     #[ignore = "expensive end-to-end proof generation; run with --ignored when touching verification"]
     fn typed_verify_accepts_proof_created_by_typed_builder() {
         use crate::gadgets::elgamal::spend_auth_g_affine;
-        use crate::vote_proof::build_vote_proof_from_delegation;
-        use group::Curve;
-        use orchard::keys::SpendingKey;
+        use crate::group::Curve;
+        use crate::vote_proof::{
+            build_vote_proof_from_delegation, derive_vote_authority_transition,
+        };
+        use voting_crypto_deps::orchard::keys::SpendingKey;
 
         let sk = SpendingKey::from_bytes([0x42; 32]).expect("valid test spending key");
         let ea_pk = (spend_auth_g_affine() * pallas::Scalar::from(42u64)).to_affine();
+        let address_index = 1;
+        let total_note_value = 12_500_000;
+        let van_comm_rand = pallas::Base::from(0xDEAD_u64);
+        let voting_round_id = pallas::Base::from(0xCAFE_u64);
+        let proposal_id = 50;
+        let proposal_authority_old = crate::params::MAX_PROPOSAL_AUTHORITY;
+        let transition = derive_vote_authority_transition(
+            &sk,
+            address_index,
+            total_note_value,
+            van_comm_rand,
+            voting_round_id,
+            proposal_id,
+            proposal_authority_old,
+        )
+        .expect("native vote authority transition should be valid");
         let bundle = build_vote_proof_from_delegation(
             &sk,
-            1,
-            12_500_000,
-            pallas::Base::from(0xDEAD_u64),
-            pallas::Base::from(0xCAFE_u64),
+            address_index,
+            total_note_value,
+            van_comm_rand,
+            voting_round_id,
             [pallas::Base::zero(); crate::params::VOTE_COMM_TREE_DEPTH],
             0,
             123,
-            1,
+            proposal_id,
             1,
             ea_pk,
             pallas::Scalar::from(7u64),
-            65535,
+            proposal_authority_old,
             true,
         )
         .expect("vote proof builder should produce a valid proof");
 
+        let expected_root = (0..crate::params::VOTE_COMM_TREE_DEPTH)
+            .fold(transition.vote_authority_note_old, |current, _| {
+                crate::protocol_hash::poseidon_hash_2(current, pallas::Base::zero())
+            });
+        assert_eq!(bundle.instance.vote_comm_tree_root, expected_root);
+        assert_eq!(
+            bundle.instance.vote_authority_note_new,
+            transition.vote_authority_note_new
+        );
+
         verify_vote_proof(&bundle.proof, &bundle.instance)
             .expect("typed verifier should accept the builder's proof and public inputs");
+        let (_, _, vk) = vote_proof_cached_keys().unwrap();
+        verify_proof_bytes(
+            "vote proof",
+            &vote_proof_params(),
+            vk,
+            &bundle.proof,
+            &bundle.instance.to_halo2_instance(),
+        )
+        .expect("fresh verifier params");
+        let mut wrong_round = bundle.instance;
+        wrong_round.voting_round_id += pallas::Base::from(1);
+        assert!(verify_vote_proof(&bundle.proof, &wrong_round).is_err());
+    }
+
+    #[test]
+    fn prepare_vote_proof_proving_signature_returns_result() {
+        let _: fn() -> Result<bool, ProveError> = prepare_vote_proof_proving;
+    }
+
+    // Exercise the warm entry point first, then repeat preparation and prove
+    // within the same narrow pool. LRZ must retain ordinary proving behavior.
+    #[test]
+    #[ignore = "real proof with prepared commitments; also exercised in CI"]
+    fn prepared_proving_roundtrip() {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(6)
+            .build()
+            .unwrap()
+            .install(|| {
+                warm_vote_proof_keys().expect("warm keys");
+                let first = prepare_vote_proof_proving().expect("prepare keys");
+                assert_eq!(first, !cfg!(feature = "lrz"));
+                assert_eq!(
+                    prepare_vote_proof_proving().expect("repeat preparation"),
+                    first
+                );
+                typed_verify_accepts_proof_created_by_typed_builder();
+            });
     }
 }

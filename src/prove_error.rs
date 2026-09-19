@@ -1,12 +1,24 @@
-use halo2_proofs::{
+use crate::rand::rngs::OsRng;
+use std::vec::Vec;
+use voting_crypto_deps::halo2_proofs::{
     pasta::EqAffine,
     plonk::{self, create_proof, verify_proof, SingleVerifier},
     poly::commitment::Params,
     transcript::{Blake2bRead, Blake2bWrite, Challenge255},
 };
-use pasta_curves::vesta;
-use rand::rngs::OsRng;
-use std::vec::Vec;
+use voting_crypto_deps::pasta_curves::vesta;
+
+/// Prepare the selected backend without requiring an unpublished facade API.
+/// Zakura shares the table cache across calls and clones; LRZ has no tables.
+#[cfg(not(feature = "lrz"))]
+pub(crate) fn prepare_commitments(params: &Params<EqAffine>) -> bool {
+    params.prepare_commitments()
+}
+
+#[cfg(feature = "lrz")]
+pub(crate) fn prepare_commitments(_params: &Params<EqAffine>) -> bool {
+    false
+}
 
 pub(crate) fn create_proof_bytes<ConcreteCircuit>(
     params: &Params<EqAffine>,
@@ -15,7 +27,8 @@ pub(crate) fn create_proof_bytes<ConcreteCircuit>(
     public_inputs: &[vesta::Scalar],
 ) -> Result<Vec<u8>, ProveError>
 where
-    ConcreteCircuit: plonk::Circuit<vesta::Scalar>,
+    ConcreteCircuit: plonk::Circuit<vesta::Scalar> + Sync,
+    ConcreteCircuit::Config: Send,
 {
     let mut transcript = Blake2bWrite::<_, EqAffine, Challenge255<_>>::init(vec![]);
     create_proof(
@@ -102,7 +115,7 @@ impl std::error::Error for ProveError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use halo2_proofs::{
+    use voting_crypto_deps::halo2_proofs::{
         circuit::{Layouter, SimpleFloorPlanner, Value},
         plonk::{Advice, Column, ConstraintSystem, Error as PlonkError, Instance},
     };

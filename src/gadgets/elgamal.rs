@@ -16,16 +16,18 @@
 //! consumers and internal scalar/encryption helpers for the builder and tests.
 
 #[cfg(test)]
-use ff::Field;
-use halo2_gadgets::ecc::{chip::EccChip, FixedPointBaseField, NonIdentityPoint, ScalarVar};
-use halo2_proofs::{
+use crate::ff::Field;
+use voting_crypto_deps::halo2_gadgets::ecc::{
+    chip::EccChip, FixedPointBaseField, NonIdentityPoint, ScalarVar,
+};
+use voting_crypto_deps::halo2_proofs::{
     circuit::{AssignedCell, Layouter},
     plonk::{Column, Error, Instance as InstanceColumn},
 };
-use orchard::constants::{OrchardBaseFieldBases, OrchardFixedBases};
+use voting_crypto_deps::orchard::constants::{OrchardBaseFieldBases, OrchardFixedBases};
 #[cfg(test)]
-use pasta_curves::arithmetic::CurveAffine;
-use pasta_curves::pallas;
+use voting_crypto_deps::pasta_curves::arithmetic::CurveAffine;
+use voting_crypto_deps::pasta_curves::pallas;
 
 use super::nonzero::NonZeroConfig;
 
@@ -63,7 +65,7 @@ pub(crate) struct EaPkInstanceLoc {
 /// introducing a second generator point; the custom 30-bit table shares the
 /// same generator as the full-scalar SpendAuthG.
 pub fn spend_auth_g_affine() -> pallas::Affine {
-    orchard::constants::fixed_bases::spend_auth_g::generator()
+    voting_crypto_deps::orchard::constants::fixed_bases::spend_auth_g::generator()
 }
 
 /// Converts a `pallas::Base` field element to a `pallas::Scalar`.
@@ -72,7 +74,7 @@ pub fn spend_auth_g_affine() -> pallas::Affine {
 /// every canonical `pallas::Base` element is representable as a scalar. The
 /// `Option` return keeps that invariant explicit at the call sites.
 pub(crate) fn base_to_scalar(b: pallas::Base) -> Option<pallas::Scalar> {
-    use ff::PrimeField;
+    use crate::ff::PrimeField;
     pallas::Scalar::from_repr(b.to_repr()).into()
 }
 
@@ -126,7 +128,7 @@ pub(crate) fn elgamal_encrypt(
     randomness: pallas::Base,
     ea_pk: pallas::Affine,
 ) -> Result<(pallas::Base, pallas::Base, pallas::Base, pallas::Base), ElGamalEncryptError> {
-    use group::Curve;
+    use crate::group::Curve;
 
     let g = spend_auth_g_affine();
     if bool::from(randomness.is_zero()) {
@@ -196,7 +198,7 @@ pub(crate) fn prove_elgamal_encryptions(
     mut layouter: impl Layouter<pallas::Base>,
     namespace: &str,
     indices: core::ops::Range<usize>,
-    ea_pk: halo2_proofs::circuit::Value<pallas::Affine>,
+    ea_pk: voting_crypto_deps::halo2_proofs::circuit::Value<pallas::Affine>,
     ea_pk_loc: EaPkInstanceLoc,
     share_cells: [AssignedCell<pallas::Base, pallas::Base>; 16],
     r_cells: [AssignedCell<pallas::Base, pallas::Base>; 16],
@@ -304,7 +306,7 @@ pub(crate) fn prove_elgamal_encryptions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use group::{prime::PrimeCurveAffine, Curve};
+    use crate::group::Curve;
 
     #[test]
     fn elgamal_encrypt_rejects_zero_randomness() {
@@ -349,7 +351,7 @@ mod tests {
         let err = elgamal_encrypt(
             pallas::Base::zero(),
             pallas::Base::from(1),
-            pallas::Affine::identity(),
+            pallas::Affine::default(),
         )
         .expect_err("zero share under identity key should produce identity C2");
 

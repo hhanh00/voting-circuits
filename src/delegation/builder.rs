@@ -8,28 +8,28 @@
 
 use std::{iter, vec::Vec};
 
-use ff::{Field, PrimeField, PrimeFieldBits};
-use group::{Curve, GroupEncoding};
-use halo2_proofs::circuit::Value;
-use orchard::{
+use crate::ff::{Field, PrimeField, PrimeFieldBits};
+use crate::group::{Curve, GroupEncoding};
+use crate::rand::{CryptoRng, Rng};
+use voting_crypto_deps::halo2_proofs::circuit::Value;
+use voting_crypto_deps::orchard::{
     constants::{
         fixed_bases::{COMMIT_IVK_PERSONALIZATION, NOTE_COMMITMENT_PERSONALIZATION},
         L_ORCHARD_BASE, L_VALUE,
     },
     keys::{FullViewingKey, Scope, SpendValidatingKey},
     note::{
-        commitment::ExtractedNoteCommitment, nullifier::Nullifier, AssetBase, Note, NoteVersion,
-        RandomSeed, Rho,
+        commitment::ExtractedNoteCommitment, nullifier::Nullifier, Note, NoteVersion, RandomSeed,
+        Rho,
     },
     spec::NonIdentityPallasPoint,
     tree::MerklePath,
     value::NoteValue,
 };
-use pasta_curves::{
+use voting_crypto_deps::pasta_curves::{
     arithmetic::{CurveAffine, CurveExt},
     pallas,
 };
-use rand::{CryptoRng, RngCore};
 
 use super::{
     circuit::{
@@ -158,7 +158,7 @@ fn external_ivk_scalar(fvk: &FullViewingKey, ak: &SpendValidatingKey) -> pallas:
     let ak_point: pallas::Point = ak.into();
     let ak_x = point_x(&ak_point);
     let rivk = fvk.rivk(Scope::External).inner();
-    let domain = sinsemilla::CommitDomain::new(COMMIT_IVK_PERSONALIZATION);
+    let domain = voting_crypto_deps::sinsemilla::CommitDomain::new(COMMIT_IVK_PERSONALIZATION);
     let ivk = domain
         .short_commit(
             iter::empty()
@@ -208,7 +208,7 @@ fn validate_padding_slot_index(slot_index: usize) -> Result<(), DelegationBuildE
 
 // Derives the synthetic `(g_d_pad, pk_d_pad)` pair for padding slot `slot_index`.
 // `g_d_pad` is domain-separated from Orchard's `DiversifyHash`, so the pair is
-// intentionally not a valid `orchard::Address`. `pk_d_pad = [ivk] * g_d_pad`
+// intentionally not a valid `voting_crypto_deps::orchard::Address`. `pk_d_pad = [ivk] * g_d_pad`
 // satisfies condition 11 by construction (callers must pass the external ivk,
 // since padding pins `is_internal = false`). Both points are wrapped as
 // `NonIdentityPallasPoint` via `non_identity_padding_point` so the invariant fails at
@@ -233,7 +233,7 @@ fn padding_points(
 // The random seed is used to derive the psi and rcm for the note.
 // Note: Orchard's RandomSeed::random is not exposed. If it was exposed,
 // we could use it here instead of sampling a random seed.
-fn random_seed_for_rho(rho: &Rho, rng: &mut impl RngCore) -> RandomSeed {
+fn random_seed_for_rho(rho: &Rho, rng: &mut impl Rng) -> RandomSeed {
     loop {
         let mut rseed = [0u8; 32];
         rng.fill_bytes(&mut rseed);
@@ -259,7 +259,7 @@ fn note_commitment_point(
     psi: pallas::Base,
     rcm: pallas::Scalar,
 ) -> Option<pallas::Point> {
-    let domain = sinsemilla::CommitDomain::new(NOTE_COMMITMENT_PERSONALIZATION);
+    let domain = voting_crypto_deps::sinsemilla::CommitDomain::new(NOTE_COMMITMENT_PERSONALIZATION);
     // Mirrors Orchard NoteCommit while allowing synthetic padding points.
     domain
         .commit(
@@ -432,7 +432,7 @@ fn build_padding_slot(
     dom: pallas::Base,
     ivk: pallas::Scalar,
     imt_provider: &impl ImtProvider,
-    rng: &mut impl RngCore,
+    rng: &mut impl Rng,
     precomputed: Option<&PrecomputedRandomness>,
 ) -> Result<PaddingSlot, DelegationBuildError> {
     let location = PrecomputedRandomnessLocation::PaddedNote(pad_idx);
@@ -508,7 +508,7 @@ pub(super) fn build_padding_slot_for_testing(
     ak: &SpendValidatingKey,
     dom: pallas::Base,
     imt_provider: &impl ImtProvider,
-    rng: &mut impl RngCore,
+    rng: &mut impl Rng,
 ) -> Result<PaddingSlotForTesting, DelegationBuildError> {
     let padding = build_padding_slot(
         slot_index,
@@ -717,12 +717,12 @@ pub fn build_delegation_bundle(
     real_notes: Vec<RealNoteInput>,
     fvk: &FullViewingKey,
     alpha: pallas::Scalar,
-    output_recipient: orchard::Address,
+    output_recipient: voting_crypto_deps::orchard::Address,
     vote_round_id: pallas::Base,
     nc_root: pallas::Base,
     van_comm_rand: pallas::Base,
     imt_provider: &impl ImtProvider,
-    rng: &mut (impl RngCore + CryptoRng),
+    rng: &mut (impl Rng + CryptoRng),
     precomputed: Option<&PrecomputedRandomness>,
 ) -> Result<DelegationBundle, DelegationBuildError> {
     // The circuit exposes a fixed MAX_REAL_NOTES shape; callers split larger
@@ -874,7 +874,6 @@ pub fn build_delegation_bundle(
         Note::from_parts(
             sender_address,
             NoteValue::from_raw(KEYSTONE_NOTE_VALUE),
-            AssetBase::zatoshi(),
             signed_rho,
             rseed,
             DELEGATION_NOTE_VERSION,
@@ -905,7 +904,6 @@ pub fn build_delegation_bundle(
         Note::from_parts(
             output_recipient,
             NoteValue::ZERO,
-            AssetBase::zatoshi(),
             output_rho,
             rseed,
             DELEGATION_NOTE_VERSION,
@@ -968,19 +966,19 @@ pub fn build_delegation_bundle(
 mod tests {
     use super::*;
     use crate::delegation::imt::{ImtError, SpacedLeafImtProvider};
-    use ff::Field;
-    use halo2_proofs::dev::MockProver;
+    use crate::ff::Field;
+    use crate::rand::rngs::OsRng;
     use incrementalmerkletree::{Hashable, Level};
-    use orchard::{
+    use std::cell::{Cell, RefCell};
+    use voting_crypto_deps::halo2_proofs::dev::MockProver;
+    use voting_crypto_deps::orchard::{
         constants::MERKLE_DEPTH_ORCHARD,
         keys::{FullViewingKey, Scope, SpendingKey},
         note::{commitment::ExtractedNoteCommitment, Note, Rho},
         tree::{MerkleHashOrchard, MerklePath},
         value::NoteValue,
     };
-    use pasta_curves::pallas;
-    use rand::rngs::OsRng;
-    use std::cell::{Cell, RefCell};
+    use voting_crypto_deps::pasta_curves::pallas;
 
     /// Merged circuit K value.
     const K: u32 = circuit::K;
@@ -1037,7 +1035,7 @@ mod tests {
         }
     }
 
-    fn precomputed_padding_note(rng: &mut impl RngCore) -> (PaddedNoteData, Rho, RandomSeed) {
+    fn precomputed_padding_note(rng: &mut impl Rng) -> (PaddedNoteData, Rho, RandomSeed) {
         let rho = Rho::from_nf_old(Nullifier::from_inner(pallas::Base::random(&mut *rng)));
         let rseed = random_seed_for_rho(&rho, &mut *rng);
         (
@@ -1131,7 +1129,7 @@ mod tests {
         scopes: &[Scope],
         note_version: NoteVersion,
         imt_provider: &impl ImtProvider,
-        rng: &mut impl RngCore,
+        rng: &mut impl Rng,
     ) -> (Vec<RealNoteInput>, pallas::Base) {
         let n = values.len();
         assert!((1..=circuit::MAX_REAL_NOTES).contains(&n));
@@ -1212,7 +1210,7 @@ mod tests {
         values: &[u64],
         scopes: &[Scope],
         imt_provider: &impl ImtProvider,
-        rng: &mut impl RngCore,
+        rng: &mut impl Rng,
     ) -> (Vec<RealNoteInput>, pallas::Base) {
         make_real_note_inputs_with_version(
             fvk,
@@ -1269,7 +1267,7 @@ mod tests {
     fn build_single_note_bundle_with_fvk_and_precomputed(
         fvk: &FullViewingKey,
         precomputed: &PrecomputedRandomness,
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut (impl Rng + CryptoRng),
     ) -> Result<DelegationBundle, DelegationBuildError> {
         let output_recipient = fvk.address_at(1u32, Scope::External);
         let vote_round_id = pallas::Base::random(&mut *rng);
@@ -1294,7 +1292,7 @@ mod tests {
         )
     }
 
-    fn make_valid_padded_note_data(rng: &mut impl RngCore) -> PaddedNoteData {
+    fn make_valid_padded_note_data(rng: &mut impl Rng) -> PaddedNoteData {
         let rho = Rho::from_nf_old(Nullifier::from_inner(pallas::Base::random(&mut *rng)));
         let rseed = random_seed_for_rho(&rho, rng);
 
@@ -1464,7 +1462,7 @@ mod tests {
     /// personalization) rather than claiming a formal no-collision invariant.
     #[test]
     fn test_padding_personalization_is_domain_separated_from_orchard() {
-        use orchard::constants::KEY_DIVERSIFICATION_PERSONALIZATION;
+        use voting_crypto_deps::orchard::constants::KEY_DIVERSIFICATION_PERSONALIZATION;
 
         assert_ne!(
             PADDING_PERSONALIZATION, KEY_DIVERSIFICATION_PERSONALIZATION,
@@ -1489,7 +1487,7 @@ mod tests {
     /// Builds a real Orchard `Note` for use as ground truth in drift tests.
     fn fixture_real_note(
         scope: Scope,
-        rng: &mut impl RngCore,
+        rng: &mut impl Rng,
     ) -> (FullViewingKey, SpendValidatingKey, Note) {
         let sk = SpendingKey::random(rng);
         let fvk: FullViewingKey = (&sk).into();

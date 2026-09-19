@@ -26,15 +26,15 @@
 //! blinds the result with a random scalar, preventing observers from
 //! brute-forcing the address or weight from the public commitment.
 
-use halo2_gadgets::poseidon::{
+use voting_crypto_deps::halo2_gadgets::poseidon::{
     primitives::{self as poseidon, ConstantLength},
     Hash as PoseidonHash, Pow5Chip as PoseidonChip, Pow5Config as PoseidonConfig,
 };
-use halo2_proofs::{
+use voting_crypto_deps::halo2_proofs::{
     circuit::{AssignedCell, Layouter},
     plonk,
 };
-use pasta_curves::pallas;
+use voting_crypto_deps::pasta_curves::pallas;
 
 use crate::protocol_hash::{poseidon_hash_2, poseidon_hash_in_circuit};
 
@@ -140,7 +140,7 @@ pub(crate) fn van_integrity_poseidon(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ff::PrimeField;
+    use crate::ff::PrimeField;
 
     fn base_from_repr(bytes: [u8; 32]) -> pallas::Base {
         pallas::Base::from_repr(bytes).expect("frozen vector must be canonical")

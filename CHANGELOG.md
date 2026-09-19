@@ -2,6 +2,111 @@
 
 ## Unreleased
 
+## v0.12.1
+
+### Added
+
+- Added `prepare_delegation_proving`, `prepare_vote_proof_proving`, and
+  `prepare_share_reveal_proving` to build halo2 fixed-base commitment tables.
+  The existing `warm_*_keys` helpers now prepare proving automatically.
+- Prepared proving reduced measured delegation proof time by up to 31% on
+  narrow Rayon pools, at a retained-memory cost of about 26 MiB. Wide pools
+  continue to use planned multiexp; the LRZ backend returns `Ok(false)`.
+- Preparation is idempotent and single-flighted. It does not change proofs,
+  verifying keys, public inputs, or interoperability with older provers and
+  verifiers.
+
+## v0.12.0
+
+### Changed
+
+- Released the exact `v0.12.0-rc.2` implementation as `v0.12.0` without
+  circuit or verifying-key changes.
+
+## v0.12.0-rc.2
+
+### Changed
+
+- Updated the coordinated Zakura cryptography package family from `1.0.0` to
+  `1.2.0`, matching the package family selected by
+  `zakura-wallet-lib 0.1.0-rc5`.
+- Prepared `voting-crypto-deps 0.2.3` and `voting-circuits 0.12.0-rc.2`.
+
+## v0.12.0-rc.1
+
+### Changed
+
+- **Breaking:** Expanded proposal authority to support 50 usable proposal IDs.
+  This changes the delegation and vote-proof verification keys. The vote-proof
+  circuit remains at K=11 by placing authority decrement on an existing El
+  Gamal advice lane.
+
+## v0.11.2
+
+### Added
+
+- Added a native vote-authority transition helper so clients can derive an
+  ordered VAN chain before generating proofs. This does not change the vote
+  circuit, its public inputs, or its proving and verifying keys.
+
+### Changed
+
+- Updated the coordinated Zakura cryptography package family from
+  `1.0.0-rc.5` to `1.0.0`.
+- Prepared `voting-crypto-deps 0.2.2` and `voting-circuits 0.11.2`.
+
+## v0.11.1
+
+### Changed
+
+- Updated the coordinated Zakura cryptography package family from
+  `1.0.0-rc.4` to `1.0.0-rc.5`. The default Zakura graph now requires Rust
+  1.91; the LRZ graph retains Rust 1.86 support.
+- Prepared `voting-crypto-deps 0.2.1` and `voting-circuits 0.11.1`.
+
+## v0.11.0
+
+### Changed
+
+- **Breaking:** Made the Zakura cryptography family the default and renamed the
+  crates.io backend from `upstream` to `lrz`. The old `upstream*` and
+  `zakura*` feature names have been removed. Default fine-grained facade
+  features now use clean names such as `vct` and `validator`; LRZ alternatives
+  use `lrz-vct` and `lrz-validator`.
+- Updated the coordinated Zakura cryptography package family from
+  `1.0.0-rc.3` to `1.0.0-rc.4`.
+- Prepared `voting-crypto-deps 0.2.0` and `voting-circuits 0.11.0`. The default
+  Zakura graph requires Rust 1.88, while the LRZ graph retains Rust 1.86
+  support.
+
+## v0.10.3
+
+### Changed
+
+- Updated the Zakura cryptography family pin from `1.0.0-rc.1` to
+  `1.0.0-rc.3` and released `voting-crypto-deps` `0.1.2`. Field, curve, and RNG
+  traits are now selected through the active backend so upstream and Zakura
+  remain type-coherent across their dependency major versions.
+
+## v0.10.2
+
+### Added
+
+- Added fine-grained upstream and Zakura cryptography facade features,
+  including minimal `upstream-vct` and `zakura-vct` selections that avoid
+  enabling Orchard and validator-only dependencies.
+
+## v0.10.1
+
+### Added
+
+- Added an upstream-default, Zakura-opt-in cryptography dependency facade so
+  downstream applications can select one coherent package family without
+  maintaining separate voting-circuits releases. Validator-only extensions
+  also select coherent RedPallas and transaction-primitives packages without
+  adding them to lighter consumers. The validator extensions and Zakura backend
+  require Rust 1.88; the default upstream backend retains Rust 1.86 support.
+
 ## v0.10.0
 
 ### Changed

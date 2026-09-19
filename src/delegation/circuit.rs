@@ -30,8 +30,8 @@
 
 use std::vec::Vec;
 
-use group::{Curve, GroupEncoding};
-use halo2_gadgets::{
+use crate::group::{Curve, GroupEncoding};
+use voting_crypto_deps::halo2_gadgets::{
     ecc::{
         chip::{EccChip, EccConfig},
         CircuitVersion, NonIdentityPoint, Point, ScalarFixed, ScalarVar,
@@ -52,12 +52,12 @@ use halo2_gadgets::{
         lookup_range_check::{LookupRangeCheck, LookupRangeCheckConfig},
     },
 };
-use halo2_proofs::{
+use voting_crypto_deps::halo2_proofs::{
     circuit::{floor_planner, AssignedCell, Layouter, Value},
     plonk::{self, Advice, Column, Constraints, Instance as InstanceColumn, Selector},
     poly::Rotation,
 };
-use orchard::{
+use voting_crypto_deps::orchard::{
     circuit::{
         commit_ivk::{CommitIvkChip, CommitIvkConfig},
         gadget::{
@@ -79,7 +79,7 @@ use orchard::{
     tree::MerkleHashOrchard,
     value::NoteValue,
 };
-use pasta_curves::{arithmetic::CurveAffine, pallas, vesta};
+use voting_crypto_deps::pasta_curves::{arithmetic::CurveAffine, pallas, vesta};
 
 use super::{
     gadgets::{
@@ -92,7 +92,10 @@ use super::{
 };
 use crate::{
     gadgets::{address_ownership::prove_address_ownership, van_integrity},
-    params::{BALLOT_DIVISOR, RANGE_CHECK_WORD_BITS, SHARE_VALUE_BITS, SHARE_VALUE_RANGE_WORDS},
+    params::{
+        BALLOT_DIVISOR, MAX_PROPOSAL_AUTHORITY, RANGE_CHECK_WORD_BITS, SHARE_VALUE_BITS,
+        SHARE_VALUE_RANGE_WORDS,
+    },
     protocol_hash::poseidon_hash_in_circuit,
 };
 
@@ -127,9 +130,7 @@ pub(super) fn rcm_scalar_for_note_parts(
 ) -> pallas::Scalar {
     match version {
         NoteVersion::V2 => rseed.rcm_v2(rho).inner(),
-        NoteVersion::V3 | NoteVersion::V3ZSA => {
-            rseed.rcm_v3(rho, g_d, pk_d, value.inner(), &psi).inner()
-        }
+        NoteVersion::V3 => rseed.rcm_v3(rho, g_d, pk_d, value.inner(), &psi).inner(),
     }
 }
 
@@ -188,19 +189,6 @@ const GOV_NULL_PUBLIC_OFFSETS: [usize; 5] = [
 ];
 /// Public input offset for the nullifier domain.
 const DOM_PUBLIC_OFFSET: usize = 13;
-
-/// Maximum proposal authority — the default for a fresh delegation.
-///
-/// Represented as a 16-bit bitmask where each bit authorizes voting on the
-/// corresponding proposal (proposal ID = bit index from LSB).  Full authority
-/// is `2^16 - 1 = 65535`. Only bits 1–15 correspond to usable proposals
-/// (proposal IDs are 1-indexed); bit 0 is the circuit's sentinel value,
-/// permanently set and never decremented.
-///
-/// This constant is hashed into `van_comm` (condition 7) as a constant-
-/// constrained witness, baked into the verification key so a malicious prover
-/// cannot substitute a different authority value.
-const MAX_PROPOSAL_AUTHORITY: u64 = 65535; // 2^16 - 1
 
 /// Maximum number of real Ironwood notes consumed by one delegation proof.
 ///
@@ -953,7 +941,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         // Used by Condition 11 for notes with internal (change) scope.
         // ---------------------------------------------------------------
         let ivk_internal_cell = {
-            use orchard::circuit::commit_ivk::gadgets::commit_ivk;
+            use voting_crypto_deps::orchard::circuit::commit_ivk::gadgets::commit_ivk;
             let rivk_internal = ScalarFixed::new(
                 ecc_chip.clone(),
                 layouter.namespace(|| "rivk_internal"),
@@ -1509,7 +1497,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         // from the domain tag, the output note's voting hotkey address, the ballot
         // count (approximately floor-divided from v_total; see condition 8), the
         // vote round identifier, a blinding factor, and the proposal authority
-        // bitmask (MAX_PROPOSAL_AUTHORITY = 65535 for full authority).
+        // bitmask (MAX_PROPOSAL_AUTHORITY = 2^51 - 1 for full authority).
         //
         // Uses two Poseidon invocations over even arities (6 then 2).
         {
@@ -2017,16 +2005,16 @@ mod tests {
     use crate::delegation::imt::{
         derive_nullifier_domain, gov_null_hash, ImtProofData, ImtProvider, SpacedLeafImtProvider,
     };
-    use ff::Field;
-    use halo2_proofs::dev::MockProver;
+    use crate::ff::Field;
+    use crate::rand::rngs::OsRng;
     use incrementalmerkletree::{Hashable, Level};
-    use orchard::{
+    use std::string::{String, ToString};
+    use voting_crypto_deps::halo2_proofs::dev::MockProver;
+    use voting_crypto_deps::orchard::{
         keys::{FullViewingKey, Scope, SpendValidatingKey, SpendingKey},
         note::{commitment::ExtractedNoteCommitment, Note, NoteVersion, Rho},
     };
-    use pasta_curves::{arithmetic::CurveAffine, pallas};
-    use rand::rngs::OsRng;
-    use std::string::{String, ToString};
+    use voting_crypto_deps::pasta_curves::{arithmetic::CurveAffine, pallas};
 
     // Re-use the public K constant from the circuit module.
     use super::K;
@@ -2602,8 +2590,9 @@ mod tests {
     fn default_circuit_shape() {
         let t = make_test_data();
         let empty = plonk::Circuit::without_witnesses(&t.circuit);
-        let params = halo2_proofs::poly::commitment::Params::<vesta::Affine>::new(K);
-        let vk = halo2_proofs::plonk::keygen_vk(&params, &empty);
+        let params =
+            voting_crypto_deps::halo2_proofs::poly::commitment::Params::<vesta::Affine>::new(K);
+        let vk = voting_crypto_deps::halo2_proofs::plonk::keygen_vk(&params, &empty);
         assert!(
             vk.is_ok(),
             "keygen_vk must succeed on without_witnesses circuit"
@@ -2708,7 +2697,9 @@ mod tests {
 
     use std::collections::BTreeMap;
 
-    use halo2_proofs::plonk::{Any, Assigned, Assignment, Column, Error, Fixed, FloorPlanner};
+    use voting_crypto_deps::halo2_proofs::plonk::{
+        Any, Assigned, Assignment, Column, Error, Fixed, FloorPlanner,
+    };
 
     struct RegionInfo {
         name: String,
@@ -2986,9 +2977,9 @@ mod tests {
     #[test]
     #[ignore = "long-running row-budget diagnostic; run with `cargo test row_budget -- --ignored --nocapture`"]
     fn row_budget() {
-        use halo2_proofs::dev::CircuitCost;
-        use pasta_curves::vesta;
         use std::println;
+        use voting_crypto_deps::halo2_proofs::dev::CircuitCost;
+        use voting_crypto_deps::pasta_curves::vesta;
 
         let t = make_test_data();
 

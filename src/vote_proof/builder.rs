@@ -11,11 +11,11 @@
 
 use std::{string::String, vec::Vec};
 
-use ff::{Field, FromUniformBytes, PrimeField};
-use group::{Curve, GroupEncoding};
-use halo2_proofs::circuit::Value;
-use orchard::keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey};
-use pasta_curves::{
+use crate::ff::{Field, FromUniformBytes, PrimeField};
+use crate::group::{Curve, GroupEncoding};
+use voting_crypto_deps::halo2_proofs::circuit::Value;
+use voting_crypto_deps::orchard::keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey};
+use voting_crypto_deps::pasta_curves::{
     arithmetic::{Coordinates, CurveAffine},
     pallas,
 };
@@ -30,7 +30,7 @@ use super::{
 use crate::{
     domain_tags,
     gadgets::elgamal::{base_to_scalar, spend_auth_g_affine},
-    params::{BALLOT_DIVISOR, SHARE_VALUE_LIMIT, VOTE_COMM_TREE_DEPTH},
+    params::{BALLOT_DIVISOR, MAX_PROPOSAL_AUTHORITY, SHARE_VALUE_LIMIT, VOTE_COMM_TREE_DEPTH},
     shares_hash::{share_commitment, shares_hash},
     ProveError,
 };
@@ -251,6 +251,24 @@ pub struct VoteProofBundle {
     pub share_comms: [pallas::Base; 16],
 }
 
+/// Native VAN values for one proposal-authority transition.
+///
+/// This helper output lets clients derive a complete ordered authority chain
+/// before starting expensive proof generation. It uses the same address,
+/// ballot scaling, and VAN hash implementation as [`build_vote_proof_from_delegation`]
+/// and does not change the vote circuit or its public inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoteAuthorityTransition {
+    /// VAN consumed by the vote proof.
+    pub vote_authority_note_old: pallas::Base,
+    /// VAN produced by the vote proof.
+    pub vote_authority_note_new: pallas::Base,
+    /// Proposal-authority bitmask witnessed by the consumed VAN.
+    pub proposal_authority_old: u64,
+    /// Proposal-authority bitmask after consuming `proposal_id`.
+    pub proposal_authority_new: u64,
+}
+
 /// Errors that can occur during vote proof construction.
 #[derive(Debug)]
 pub enum VoteProofBuildError {
@@ -266,6 +284,15 @@ pub enum VoteProofBuildError {
     InvalidEncryptedShare(String),
     /// The proposal identifier is outside the supported 1-indexed range.
     InvalidProposalId(u64),
+    /// The proposal-authority bitmask exceeds the circuit maximum.
+    InvalidProposalAuthority(u64),
+    /// The selected proposal's authority bit has already been consumed.
+    ProposalAuthorityConsumed {
+        /// Selected proposal identifier.
+        proposal_id: u64,
+        /// Current proposal-authority bitmask.
+        proposal_authority: u64,
+    },
     /// Halo2 proof creation failed.
     Prove(ProveError),
 }
@@ -300,6 +327,23 @@ impl core::fmt::Display for VoteProofBuildError {
                     "proposal_id must be in [1, {}], got {}",
                     MAX_PROPOSAL_ID - 1,
                     proposal_id
+                )
+            }
+            VoteProofBuildError::InvalidProposalAuthority(proposal_authority) => {
+                write!(
+                    f,
+                    "proposal_authority must be at most {}, got {}",
+                    MAX_PROPOSAL_AUTHORITY, proposal_authority
+                )
+            }
+            VoteProofBuildError::ProposalAuthorityConsumed {
+                proposal_id,
+                proposal_authority,
+            } => {
+                write!(
+                    f,
+                    "proposal {} is not authorized by proposal_authority {}",
+                    proposal_id, proposal_authority
                 )
             }
             VoteProofBuildError::Prove(error) => {
@@ -345,11 +389,110 @@ fn extract_vsk(sk: &SpendingKey) -> pallas::Scalar {
     let ak_bytes = ak_point.to_bytes();
 
     // If the sign bit of ak is 1, the real ask was negated.
-    if (ak_bytes.as_ref()[31] >> 7) == 1 {
+    if (ak_bytes[31] >> 7) == 1 {
         -ask_raw
     } else {
         ask_raw
     }
+}
+
+fn next_proposal_authority(
+    proposal_authority_old: u64,
+    proposal_id: u64,
+) -> Result<u64, VoteProofBuildError> {
+    if proposal_id == 0 || proposal_id >= MAX_PROPOSAL_ID as u64 {
+        return Err(VoteProofBuildError::InvalidProposalId(proposal_id));
+    }
+    if proposal_authority_old > MAX_PROPOSAL_AUTHORITY {
+        return Err(VoteProofBuildError::InvalidProposalAuthority(
+            proposal_authority_old,
+        ));
+    }
+
+    let proposal_bit = 1u64 << proposal_id;
+    if proposal_authority_old & proposal_bit == 0 {
+        return Err(VoteProofBuildError::ProposalAuthorityConsumed {
+            proposal_id,
+            proposal_authority: proposal_authority_old,
+        });
+    }
+
+    Ok(proposal_authority_old - proposal_bit)
+}
+
+fn derive_vote_authority_transition_from_address(
+    vpk_g_d_x: pallas::Base,
+    vpk_pk_d_x: pallas::Base,
+    total_note_value: u64,
+    van_comm_rand: pallas::Base,
+    voting_round_id: pallas::Base,
+    proposal_id: u64,
+    proposal_authority_old: u64,
+) -> Result<VoteAuthorityTransition, VoteProofBuildError> {
+    let proposal_authority_new = next_proposal_authority(proposal_authority_old, proposal_id)?;
+    let num_ballots = pallas::Base::from(total_note_value / BALLOT_DIVISOR);
+    let old = van_integrity_hash(
+        vpk_g_d_x,
+        vpk_pk_d_x,
+        num_ballots,
+        voting_round_id,
+        pallas::Base::from(proposal_authority_old),
+        van_comm_rand,
+    );
+    let new = van_integrity_hash(
+        vpk_g_d_x,
+        vpk_pk_d_x,
+        num_ballots,
+        voting_round_id,
+        pallas::Base::from(proposal_authority_new),
+        van_comm_rand,
+    );
+
+    Ok(VoteAuthorityTransition {
+        vote_authority_note_old: old,
+        vote_authority_note_new: new,
+        proposal_authority_old,
+        proposal_authority_new,
+    })
+}
+
+/// Derives one VAN authority transition without constructing a proof.
+///
+/// Clients can call this repeatedly, feeding each returned
+/// `proposal_authority_new` into the next call, to plan an ordered sequence of
+/// vote proofs. The returned VANs are exactly those derived by
+/// [`build_vote_proof_from_delegation`] for the same inputs.
+/// Pass [`crate::MAX_PROPOSAL_AUTHORITY`] as `proposal_authority_old` for the
+/// first transition produced by a fresh delegation.
+pub fn derive_vote_authority_transition(
+    sk: &SpendingKey,
+    address_index: u32,
+    total_note_value: u64,
+    van_comm_rand: pallas::Base,
+    voting_round_id: pallas::Base,
+    proposal_id: u64,
+    proposal_authority_old: u64,
+) -> Result<VoteAuthorityTransition, VoteProofBuildError> {
+    let fvk: FullViewingKey = sk.into();
+    let address = fvk.address_at(address_index, Scope::External);
+    let g_d = address.g_d().to_affine();
+    let pk_d = address.pk_d().inner().to_affine();
+    let g_d_x = *pallas_coordinates(g_d)
+        .expect("Orchard address g_d is non-identity by construction")
+        .x();
+    let pk_d_x = *pallas_coordinates(pk_d)
+        .expect("Orchard address pk_d is non-identity by construction")
+        .x();
+
+    derive_vote_authority_transition_from_address(
+        g_d_x,
+        pk_d_x,
+        total_note_value,
+        van_comm_rand,
+        voting_round_id,
+        proposal_id,
+        proposal_authority_old,
+    )
 }
 
 /// Core PRF: BLAKE2b-512 bound to the spending key with voting-specific
@@ -510,7 +653,7 @@ fn deterministic_shuffle(
 /// * `anchor_height` - Caller-authenticated chain height used by the verifier
 ///   or chain to source the vote commitment tree root. The circuit carries this
 ///   as a public input but does not derive or constrain the height itself.
-/// * `proposal_id` - Which proposal to vote on (1-indexed, must be in [1, 15]).
+/// * `proposal_id` - Which proposal to vote on (1-indexed, must be in [1, 50]).
 ///   The builder checks only this circuit-supported range; the caller must
 ///   ensure the proposal is active for `voting_round_id`.
 /// * `vote_decision` - The voter's choice.
@@ -558,9 +701,8 @@ pub fn build_vote_proof_from_delegation(
     proposal_authority_old_u64: u64,
     single_share: bool,
 ) -> Result<VoteProofBundle, VoteProofBuildError> {
-    if proposal_id == 0 || proposal_id >= MAX_PROPOSAL_ID as u64 {
-        return Err(VoteProofBuildError::InvalidProposalId(proposal_id));
-    }
+    let proposal_authority_new_u64 =
+        next_proposal_authority(proposal_authority_old_u64, proposal_id)?;
 
     let ea_pk_coords =
         pallas_coordinates(ea_pk).ok_or(VoteProofBuildError::InvalidElectionPublicKey)?;
@@ -589,10 +731,12 @@ pub fn build_vote_proof_from_delegation(
 
     // ---- Fast key-chain consistency checks (instant, no circuit) ----
     {
+        use crate::ff::PrimeFieldBits;
         use core::iter;
-        use group::ff::PrimeFieldBits;
-        use halo2_gadgets::sinsemilla::primitives::CommitDomain;
-        use orchard::constants::{fixed_bases::COMMIT_IVK_PERSONALIZATION, L_ORCHARD_BASE};
+        use voting_crypto_deps::halo2_gadgets::sinsemilla::primitives::CommitDomain;
+        use voting_crypto_deps::orchard::constants::{
+            fixed_bases::COMMIT_IVK_PERSONALIZATION, L_ORCHARD_BASE,
+        };
 
         // Check 1: [vsk] * SpendAuthG must match the ak from the FullViewingKey.
         let ak_from_vsk = (spend_auth_g_affine() * vsk).to_affine();
@@ -632,7 +776,6 @@ pub fn build_vote_proof_from_delegation(
 
     let proposal_authority_old = pallas::Base::from(proposal_authority_old_u64);
     let one_shifted = pallas::Base::from(1u64 << proposal_id);
-    let proposal_authority_new = proposal_authority_old - one_shifted;
 
     // ---- Ballot scaling (must match ZKP #1's BALLOT_DIVISOR) ----
 
@@ -643,25 +786,24 @@ pub fn build_vote_proof_from_delegation(
     // The VAN commitment hashes num_ballots (not raw zatoshi), matching
     // the delegation circuit (ZKP #1 condition 7).
 
-    let vote_authority_note_old = van_integrity_hash(
+    let transition = derive_vote_authority_transition_from_address(
         vpk_g_d_x,
         vpk_pk_d_x,
-        num_ballots_base,
-        voting_round_id,
-        proposal_authority_old,
+        total_note_value,
         van_comm_rand,
+        voting_round_id,
+        proposal_id,
+        proposal_authority_old_u64,
+    )?;
+    debug_assert_eq!(
+        transition.proposal_authority_new,
+        proposal_authority_new_u64
     );
+    let vote_authority_note_old = transition.vote_authority_note_old;
 
     let van_nullifier = van_nullifier_hash(vsk_nk, voting_round_id, vote_authority_note_old);
 
-    let vote_authority_note_new = van_integrity_hash(
-        vpk_g_d_x,
-        vpk_pk_d_x,
-        num_ballots_base,
-        voting_round_id,
-        proposal_authority_new,
-        van_comm_rand,
-    );
+    let vote_authority_note_new = transition.vote_authority_note_new;
 
     // ---- Shares (denomination-based split of num_ballots into 16 parts) ----
     // Each share must be in [0, 2^30) for the range check.
@@ -875,8 +1017,8 @@ pub fn build_vote_proof_from_delegation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ff::Field;
-    use group::Group;
+    use crate::ff::Field;
+    use crate::group::Group;
 
     fn test_sk() -> SpendingKey {
         SpendingKey::from_bytes([0x42; 32]).expect("valid spending key")
@@ -941,6 +1083,98 @@ mod tests {
                 VoteProofBuildError::InvalidProposalId(rejected) if rejected == proposal_id
             ));
         }
+    }
+
+    #[test]
+    fn authority_transition_derives_an_ordered_van_chain() {
+        let sk = test_sk();
+        let first = derive_vote_authority_transition(
+            &sk,
+            1,
+            BALLOT_DIVISOR,
+            test_van(),
+            test_round_id(),
+            1,
+            65535,
+        )
+        .expect("first transition should be valid");
+        let second = derive_vote_authority_transition(
+            &sk,
+            1,
+            BALLOT_DIVISOR,
+            test_van(),
+            test_round_id(),
+            2,
+            first.proposal_authority_new,
+        )
+        .expect("second transition should be valid");
+
+        assert_eq!(first.proposal_authority_new, 65533);
+        assert_eq!(second.proposal_authority_old, first.proposal_authority_new);
+        assert_eq!(second.proposal_authority_new, 65529);
+        assert_eq!(
+            second.vote_authority_note_old,
+            first.vote_authority_note_new
+        );
+    }
+
+    #[test]
+    fn authority_transition_accepts_maximum_proposal_id() {
+        let transition = derive_vote_authority_transition(
+            &test_sk(),
+            1,
+            BALLOT_DIVISOR,
+            test_van(),
+            test_round_id(),
+            50,
+            MAX_PROPOSAL_AUTHORITY,
+        )
+        .expect("proposal 50 should consume the highest usable authority bit");
+
+        assert_eq!(transition.proposal_authority_old, MAX_PROPOSAL_AUTHORITY);
+        assert_eq!(
+            transition.proposal_authority_new,
+            MAX_PROPOSAL_AUTHORITY - (1 << 50)
+        );
+    }
+
+    #[test]
+    fn authority_transition_rejects_invalid_or_consumed_authority() {
+        let sk = test_sk();
+        let first_invalid = MAX_PROPOSAL_AUTHORITY + 1;
+        let out_of_range = derive_vote_authority_transition(
+            &sk,
+            1,
+            BALLOT_DIVISOR,
+            test_van(),
+            test_round_id(),
+            1,
+            first_invalid,
+        )
+        .expect_err("authority must fit the circuit range");
+        assert!(matches!(
+            out_of_range,
+            VoteProofBuildError::InvalidProposalAuthority(rejected)
+                if rejected == first_invalid
+        ));
+
+        let consumed = derive_vote_authority_transition(
+            &sk,
+            1,
+            BALLOT_DIVISOR,
+            test_van(),
+            test_round_id(),
+            2,
+            65531,
+        )
+        .expect_err("proposal 2 bit is clear");
+        assert!(matches!(
+            consumed,
+            VoteProofBuildError::ProposalAuthorityConsumed {
+                proposal_id: 2,
+                proposal_authority: 65531
+            }
+        ));
     }
 
     #[test]
@@ -1661,8 +1895,9 @@ mod tests {
 
     #[test]
     fn prove_error_maps_into_build_error() {
-        let err =
-            VoteProofBuildError::from(ProveError::Halo2(halo2_proofs::plonk::Error::Synthesis));
+        let err = VoteProofBuildError::from(ProveError::Halo2(
+            voting_crypto_deps::halo2_proofs::plonk::Error::Synthesis,
+        ));
 
         assert!(matches!(err, VoteProofBuildError::Prove(_)));
     }
