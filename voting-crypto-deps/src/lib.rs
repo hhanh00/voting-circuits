@@ -66,12 +66,16 @@ pub use ::halo2_proofs;
 pub use ::orchard;
 #[cfg(feature = "pasta")]
 pub use ::pasta_curves;
-#[cfg(feature = "rand")]
+#[cfg(any(feature = "rand", feature = "lrz-rand"))]
 pub mod rand {
-    pub use ::rand::{CryptoRng, Rng};
+    #[cfg(feature = "rand")]
+    use ::rand;
+    #[cfg(feature = "lrz-rand")]
+    use lrz_rand as rand;
+    pub use rand::{CryptoRng, Rng};
 
     pub mod rngs {
-        use ::rand::{
+        use super::rand::{
             rand_core::{TryCryptoRng, TryRng, UnwrapErr},
             rngs::SysRng,
         };
@@ -116,8 +120,6 @@ pub use lrz_halo2_proofs as halo2_proofs;
 pub use lrz_orchard as orchard;
 #[cfg(feature = "lrz-pasta")]
 pub use lrz_pasta_curves as pasta_curves;
-#[cfg(feature = "lrz-rand")]
-pub use lrz_rand as rand;
 #[cfg(feature = "lrz-validator")]
 pub use lrz_reddsa as reddsa;
 #[cfg(feature = "lrz-sinsemilla")]
