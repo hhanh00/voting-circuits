@@ -33,8 +33,7 @@ use voting_circuits::vote_proof::Circuit as VoteProofCircuit;
 // ... assemble public/private inputs and run halo2_proofs
 ```
 
-The default Zakura backend requires Rust 1.91. The alternate LRZ backend
-supports Rust 1.86.
+Both the default Zakura backend and the alternate LRZ backend require Rust 1.97.
 
 ### Cryptography backend
 
@@ -44,7 +43,7 @@ packages, so Zakura consumers use a plain dependency declaration.
 LRZ consumers select the crates.io package family explicitly:
 
 ```toml
-voting-circuits = { version = "0.12", default-features = false, features = ["lrz"] }
+voting-circuits = { version = "0.15", default-features = false, features = ["lrz"] }
 ```
 
 The default Zakura features and `lrz` are mutually exclusive. Disabling default
@@ -114,9 +113,12 @@ Reusable halo2 gadgets that appear in more than one circuit:
 
 ## Dependency on Orchard
 
-The default backend uses the Zakura Orchard package. The opt-in LRZ backend
-uses the API-compatible crates.io `orchard 0.15` release. Both enable the
-`circuit` and `unstable-voting-circuits` features required by the governance proofs. The
+The default backend uses Zakura Orchard's `circuit-composition` interface,
+including typed witness adapters and selected Halo2 components. Its Common
+packages are pinned together to the published `5.4.0` release. Wallet consumers sharing Orchard types can use
+`zakura-wallet-lib 0.1.0-rc9.7` with this Common family. The opt-in LRZ backend
+uses crates.io `orchard 0.16` with its
+`circuit` and `unstable-voting-circuits` features. The
 delegation bundle builder requires Ironwood V3 notes and constructs its
 synthetic signed and output notes as V3.
 

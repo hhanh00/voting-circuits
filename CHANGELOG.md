@@ -2,6 +2,61 @@
 
 ## Unreleased
 
+## v0.15.0
+
+### Changed
+
+- Updated the default backend to published Common 5.4.0 and
+  `voting-crypto-deps 0.5.0`. All Common packages resolve from crates.io;
+  no Git overrides are needed. The independent LRZ backend is retained.
+- Common 5 removes the field-bit API, so commitment inputs now expand each
+  canonical field encoding least-significant bit first. This yields the same
+  bits, and the circuit constraints and verification-key fixtures are unchanged.
+- The default backend's public Orchard types now belong to Common 5.
+  Consumers sharing notes, keys, or witnesses must use the same family;
+  `zakura-wallet-lib 0.1.0-rc9.7` supports it. Common 4 types are not
+  interchangeable with the new default types.
+
+## v0.14.0
+
+### Changed
+
+- Updated the default backend to published Common 4.0.0 and
+  `voting-crypto-deps 0.4.0`. All Common packages resolve from crates.io;
+  no Git overrides are needed. The independent LRZ backend is retained.
+- Use Orchard's opt-in circuit-composition interface for existing Halo2
+  components and typed witness adapters for canonical private witness encodings.
+  Adapted spend randomizers and note-value witnesses without changing the
+  circuit constraints or verification-key fixtures.
+- The default backend's public Orchard types now belong to Common 4.
+  Consumers sharing notes, keys, or witnesses must use the same family;
+  `zakura-wallet-lib 0.1.0-rc9.2` supports it. Common 3 types are not
+  interchangeable with the new default types.
+
+## v0.13.0
+
+### Changed
+
+- Updated the default cryptography backend to Zakura Common 3.0.0. The
+  default backend now requires Rust 1.97. Updated the LRZ validator family
+  to the corresponding stable bip32 releases so both backends resolve together.
+
+- Released `voting-crypto-deps 0.3.0`. Consumers must use its Common v3
+  types for notes, addresses, witnesses, and randomness; Common v2 types are
+  no longer interchangeable with the default backend.
+
+- Kept the published IMT as an independent oracle by comparing canonical field
+  encodings across the old and current dependency families.
+
+## v0.12.2
+
+### Changed
+
+- Updated the coordinated Zakura cryptography package family from `1.2.0` to
+  `2.0.0`, matching the package family selected by
+  `zakura-wallet-lib 0.1.0-rc6`.
+- Prepared `voting-crypto-deps 0.2.4` and `voting-circuits 0.12.2`.
+
 ## v0.12.1
 
 ### Added

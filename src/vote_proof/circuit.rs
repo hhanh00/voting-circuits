@@ -52,6 +52,10 @@
 
 use std::vec::Vec;
 
+use voting_crypto_deps::composition::{
+    assign_free_advice, AddChip, AddConfig, AddInstruction, CommitIvkChip, CommitIvkConfig,
+    OrchardCommitDomains, OrchardFixedBases, OrchardHashDomains,
+};
 use voting_crypto_deps::halo2_gadgets::{
     ecc::{
         chip::{EccChip, EccConfig},
@@ -67,16 +71,6 @@ use voting_crypto_deps::halo2_gadgets::{
 use voting_crypto_deps::halo2_proofs::{
     circuit::{floor_planner, AssignedCell, Layouter, Value},
     plonk::{self, Advice, Column, ConstraintSystem, Fixed, Instance as InstanceColumn},
-};
-use voting_crypto_deps::orchard::{
-    circuit::{
-        commit_ivk::{CommitIvkChip, CommitIvkConfig},
-        gadget::{
-            add_chip::{AddChip, AddConfig},
-            assign_free_advice, AddInstruction,
-        },
-    },
-    constants::{OrchardCommitDomains, OrchardFixedBases, OrchardHashDomains},
 };
 use voting_crypto_deps::pasta_curves::{pallas, vesta};
 
@@ -1590,7 +1584,7 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ff::PrimeFieldBits;
+    use crate::encoding::byte_bits;
     use crate::ff::{Field, PrimeField};
     use crate::gadgets::elgamal::{base_to_scalar, elgamal_encrypt, spend_auth_g_affine};
     use crate::group::{Curve, Group};
@@ -1604,9 +1598,7 @@ mod tests {
     use voting_crypto_deps::pasta_curves::arithmetic::CurveAffine;
     use voting_crypto_deps::pasta_curves::pallas;
 
-    use voting_crypto_deps::orchard::constants::{
-        fixed_bases::COMMIT_IVK_PERSONALIZATION, L_ORCHARD_BASE,
-    };
+    use voting_crypto_deps::composition::{COMMIT_IVK_PERSONALIZATION, L_ORCHARD_BASE};
 
     /// Generates an El Gamal keypair for testing.
     fn generate_ea_keypair() -> (pallas::Scalar, pallas::Affine) {
@@ -1685,8 +1677,8 @@ mod tests {
         let ivk_v = domain
             .short_commit(
                 iter::empty()
-                    .chain(ak_x.to_le_bits().iter().by_vals().take(L_ORCHARD_BASE))
-                    .chain(nk.to_le_bits().iter().by_vals().take(L_ORCHARD_BASE)),
+                    .chain(byte_bits(ak_x.to_repr()).take(L_ORCHARD_BASE))
+                    .chain(byte_bits(nk.to_repr()).take(L_ORCHARD_BASE)),
                 &rivk_v,
             )
             .expect("CommitIvk should not produce ⊥ for random inputs");

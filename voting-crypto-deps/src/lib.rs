@@ -6,8 +6,7 @@
 //! `lrz-*` features. Mixing the two package families, or selecting neither
 //! family, is an error.
 //!
-//! The facade itself supports Rust 1.86 in LRZ mode. The default Zakura
-//! packages currently require Rust 1.91.
+//! Both dependency families require Rust 1.97.
 
 #![deny(missing_debug_implementations)]
 #![deny(unsafe_code)]
@@ -56,6 +55,19 @@ compile_error!("Zakura and LRZ dependency features cannot be enabled together");
 )))]
 compile_error!("enable at least one Zakura or LRZ dependency feature");
 
+#[cfg(feature = "orchard")]
+pub use ::incrementalmerkletree;
+#[cfg(feature = "orchard")]
+pub use ::zcash_note_encryption;
+#[cfg(feature = "orchard")]
+pub use ::zip32;
+#[cfg(feature = "lrz-orchard")]
+pub use lrz_incrementalmerkletree as incrementalmerkletree;
+#[cfg(feature = "lrz-orchard")]
+pub use lrz_zcash_note_encryption as zcash_note_encryption;
+#[cfg(feature = "lrz-orchard")]
+pub use lrz_zip32 as zip32;
+
 #[cfg(feature = "gadgets")]
 pub use ::halo2_gadgets;
 #[cfg(feature = "poseidon")]
@@ -66,12 +78,14 @@ pub use ::halo2_proofs;
 pub use ::orchard;
 #[cfg(feature = "pasta")]
 pub use ::pasta_curves;
-#[cfg(feature = "rand")]
+#[cfg(any(feature = "rand", feature = "lrz-rand"))]
 pub mod rand {
-    pub use ::rand::{CryptoRng, Rng};
+    use ::rand as backend;
+
+    pub use backend::{CryptoRng, Rng};
 
     pub mod rngs {
-        use ::rand::{
+        use super::backend::{
             rand_core::{TryCryptoRng, TryRng, UnwrapErr},
             rngs::SysRng,
         };
@@ -116,8 +130,6 @@ pub use lrz_halo2_proofs as halo2_proofs;
 pub use lrz_orchard as orchard;
 #[cfg(feature = "lrz-pasta")]
 pub use lrz_pasta_curves as pasta_curves;
-#[cfg(feature = "lrz-rand")]
-pub use lrz_rand as rand;
 #[cfg(feature = "lrz-validator")]
 pub use lrz_reddsa as reddsa;
 #[cfg(feature = "lrz-sinsemilla")]
@@ -134,5 +146,296 @@ mod tests {
         let parsed =
             zcash_primitives::transaction::components::orchard::read_action_without_auth(&[][..]);
         let _: Option<orchard::Action<()>> = parsed.ok();
+    }
+}
+
+/// Canonical spend-authorization randomizer for the selected Orchard backend.
+#[cfg(feature = "orchard")]
+pub use orchard::primitives::redpallas::SpendAuthRandomizer;
+#[cfg(feature = "lrz-orchard")]
+pub type SpendAuthRandomizer = pasta_curves::pallas::Scalar;
+
+/// Converts a circuit witness scalar to the selected backend's signing randomizer.
+#[cfg(any(feature = "orchard", feature = "lrz-orchard"))]
+pub fn spend_auth_randomizer(scalar: &pasta_curves::pallas::Scalar) -> SpendAuthRandomizer {
+    #[cfg(feature = "orchard")]
+    {
+        use pasta_curves::group::ff::PrimeField;
+        SpendAuthRandomizer::from_bytes(scalar.to_repr()).unwrap()
+    }
+    #[cfg(feature = "lrz-orchard")]
+    {
+        *scalar
+    }
+}
+
+/// Value representation consumed by the selected Orchard commitment gadget.
+#[cfg(feature = "orchard")]
+pub type NoteValueWitness = pasta_curves::pallas::Base;
+#[cfg(feature = "lrz-orchard")]
+pub type NoteValueWitness = orchard::value::NoteValue;
+
+/// Preserves the note value while adapting the selected gadget's witness type.
+#[cfg(any(feature = "orchard", feature = "lrz-orchard"))]
+pub fn note_value_witness(value: orchard::value::NoteValue) -> NoteValueWitness {
+    #[cfg(feature = "orchard")]
+    {
+        pasta_curves::pallas::Base::from(value.inner())
+    }
+    #[cfg(feature = "lrz-orchard")]
+    {
+        value
+    }
+}
+
+#[cfg(any(feature = "orchard", feature = "lrz-orchard"))]
+mod composition_witness;
+#[cfg(any(feature = "orchard", feature = "lrz-orchard"))]
+pub use composition_witness::{note_psi, note_trapdoor, spend_authorizing_scalar, CircuitValue};
+
+#[cfg(feature = "orchard")]
+pub mod composition {
+    pub use super::orchard::circuit::composition::*;
+    pub use super::NonIdentityPallasPoint;
+}
+#[cfg(feature = "orchard")]
+pub use orchard::circuit::composition::witness::NoteCommitTrapdoor as NoteTrapdoor;
+#[cfg(feature = "lrz-orchard")]
+pub use orchard::note::commitment::NoteCommitTrapdoor as NoteTrapdoor;
+#[cfg(feature = "lrz-orchard")]
+pub mod composition {
+    pub use super::orchard::{
+        circuit::{
+            commit_ivk::{gadgets::commit_ivk, CommitIvkChip, CommitIvkConfig},
+            gadget::{
+                add_chip::{AddChip, AddConfig},
+                assign_free_advice, derive_nullifier, AddInstruction,
+            },
+            note_commit::{gadgets::note_commit, NoteCommitChip, NoteCommitConfig},
+        },
+        constants::{
+            fixed_bases::{
+                spend_auth_g::{
+                    generator as spend_auth_generator, U as SPEND_AUTH_U, Z as SPEND_AUTH_Z,
+                },
+                COMMIT_IVK_PERSONALIZATION, NOTE_COMMITMENT_PERSONALIZATION,
+            },
+            OrchardBaseFieldBases, OrchardCommitDomains, OrchardFixedBases, OrchardFixedBasesFull,
+            OrchardHashDomains, L_ORCHARD_BASE, L_VALUE, MERKLE_DEPTH_ORCHARD,
+        },
+        spec::NonIdentityPallasPoint,
+    };
+}
+
+#[cfg(any(feature = "orchard", feature = "lrz-orchard"))]
+pub fn transmission_point(key: &DiversifiedTransmissionKey) -> composition::NonIdentityPallasPoint {
+    #[cfg(feature = "orchard")]
+    {
+        *key
+    }
+    #[cfg(feature = "lrz-orchard")]
+    {
+        key.inner()
+    }
+}
+#[cfg(any(feature = "orchard", feature = "lrz-orchard"))]
+pub fn rho_from_nullifier(nf: orchard::note::Nullifier) -> orchard::note::Rho {
+    orchard::note::Rho::from_bytes(&nf.to_bytes()).unwrap()
+}
+#[cfg(all(
+    any(feature = "orchard", feature = "lrz-orchard"),
+    any(feature = "rand", feature = "lrz-rand"),
+))]
+/// Samples a spending key using fresh cryptographic randomness.
+///
+/// ```compile_fail
+/// fn insecure(rng: &mut impl voting_crypto_deps::rand::Rng) {
+///     voting_crypto_deps::random_spending_key(rng);
+/// }
+/// ```
+pub fn random_spending_key(
+    rng: &mut (impl rand::Rng + rand::CryptoRng),
+) -> orchard::keys::SpendingKey {
+    loop {
+        let mut bytes = [0; 32];
+        rng.fill_bytes(&mut bytes);
+        if let Some(key) = orchard::keys::SpendingKey::from_bytes(bytes).into_option() {
+            return key;
+        }
+    }
+}
+#[cfg(all(
+    any(feature = "orchard", feature = "lrz-orchard"),
+    any(feature = "rand", feature = "lrz-rand"),
+))]
+pub fn dummy_merkle_path(rng: &mut impl rand::Rng) -> orchard::tree::MerklePath {
+    use pasta_curves::{
+        group::ff::{Field, PrimeField},
+        pallas,
+    };
+    orchard::tree::MerklePath::from_parts(
+        rng.next_u32(),
+        core::array::from_fn(|_| {
+            orchard::tree::MerkleHashOrchard::from_bytes(&pallas::Base::random(&mut *rng).to_repr())
+                .unwrap()
+        }),
+    )
+}
+/// Builds a native ZEC note through the selected Orchard family's constructor.
+///
+/// The ZSA Orchard line used by the LRZ family takes the note's asset; voting
+/// notes are always native ZEC.
+#[cfg(any(feature = "orchard", feature = "lrz-orchard"))]
+fn note_from_parts(
+    recipient: orchard::Address,
+    value: orchard::value::NoteValue,
+    rho: orchard::note::Rho,
+    seed: orchard::note::RandomSeed,
+    version: orchard::note::NoteVersion,
+) -> Option<orchard::note::Note> {
+    #[cfg(feature = "orchard")]
+    {
+        orchard::note::Note::from_parts(recipient, value, rho, seed, version).into_option()
+    }
+    #[cfg(feature = "lrz-orchard")]
+    {
+        orchard::note::Note::from_parts(
+            recipient,
+            value,
+            orchard::note::AssetBase::zatoshi(),
+            rho,
+            seed,
+            version,
+        )
+        .into_option()
+    }
+}
+
+#[cfg(all(
+    any(feature = "orchard", feature = "lrz-orchard"),
+    any(feature = "rand", feature = "lrz-rand"),
+))]
+/// Creates a zero-value fixture note and its fresh keys; never represents a chain note.
+pub fn dummy_note(
+    rng: &mut (impl rand::Rng + rand::CryptoRng),
+    rho: Option<orchard::note::Rho>,
+    version: orchard::note::NoteVersion,
+) -> (
+    orchard::keys::SpendingKey,
+    orchard::keys::FullViewingKey,
+    orchard::note::Note,
+) {
+    use pasta_curves::{
+        group::ff::{Field, PrimeField},
+        pallas,
+    };
+    let sk = random_spending_key(rng);
+    let fvk = orchard::keys::FullViewingKey::from(&sk);
+    let recipient = fvk.address_at(0u32, orchard::keys::Scope::External);
+    let rho = rho.unwrap_or_else(|| {
+        orchard::note::Rho::from_bytes(&pallas::Base::random(&mut *rng).to_repr()).unwrap()
+    });
+    loop {
+        let mut bytes = [0; 32];
+        rng.fill_bytes(&mut bytes);
+        if let Some(seed) = orchard::note::RandomSeed::from_bytes(bytes, &rho).into_option() {
+            if let Some(note) = note_from_parts(
+                recipient,
+                orchard::value::NoteValue::ZERO,
+                rho,
+                seed,
+                version,
+            ) {
+                return (sk, fvk, note);
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    any(feature = "orchard", feature = "lrz-orchard"),
+    any(feature = "rand", feature = "lrz-rand"),
+))]
+/// Creates a note with fresh cryptographic seed material, retrying invalid seeds.
+pub fn new_note(
+    recipient: orchard::Address,
+    value: orchard::value::NoteValue,
+    rho: orchard::note::Rho,
+    version: orchard::note::NoteVersion,
+    rng: &mut (impl rand::Rng + rand::CryptoRng),
+) -> orchard::note::Note {
+    loop {
+        let mut bytes = [0; 32];
+        rng.fill_bytes(&mut bytes);
+        if let Some(seed) = orchard::note::RandomSeed::from_bytes(bytes, &rho).into_option() {
+            if let Some(note) = note_from_parts(recipient, value, rho, seed, version) {
+                return note;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "orchard")]
+pub use composition_witness::NonIdentityPallasPoint;
+#[cfg(feature = "orchard")]
+pub use orchard::circuit::composition::witness::{CommitIvkRandomness, NullifierDerivingKey};
+#[cfg(feature = "lrz-orchard")]
+pub use orchard::keys::{CommitIvkRandomness, DiversifiedTransmissionKey, NullifierDerivingKey};
+#[cfg(feature = "orchard")]
+pub type DiversifiedTransmissionKey = NonIdentityPallasPoint;
+
+#[cfg(any(feature = "orchard", feature = "lrz-orchard"))]
+pub fn nullifier_key(key: &orchard::keys::FullViewingKey) -> NullifierDerivingKey {
+    #[cfg(feature = "orchard")]
+    {
+        NullifierDerivingKey::from(key)
+    }
+    #[cfg(feature = "lrz-orchard")]
+    {
+        *key.nk()
+    }
+}
+#[cfg(any(feature = "orchard", feature = "lrz-orchard"))]
+pub fn viewing_randomness(
+    key: &orchard::keys::FullViewingKey,
+    scope: orchard::keys::Scope,
+) -> CommitIvkRandomness {
+    #[cfg(feature = "orchard")]
+    {
+        CommitIvkRandomness::from_viewing_key(key, scope)
+    }
+    #[cfg(feature = "lrz-orchard")]
+    {
+        key.rivk(scope)
+    }
+}
+#[cfg(any(feature = "orchard", feature = "lrz-orchard"))]
+pub fn diversified_base(address: &orchard::Address) -> composition::NonIdentityPallasPoint {
+    #[cfg(feature = "orchard")]
+    {
+        NonIdentityPallasPoint::from_witness(
+            orchard::circuit::composition::witness::NonIdentityPallasPoint::diversified_base(
+                address,
+            ),
+        )
+    }
+    #[cfg(feature = "lrz-orchard")]
+    {
+        address.g_d()
+    }
+}
+#[cfg(any(feature = "orchard", feature = "lrz-orchard"))]
+pub fn transmission_key(address: &orchard::Address) -> DiversifiedTransmissionKey {
+    #[cfg(feature = "orchard")]
+    {
+        NonIdentityPallasPoint::from_witness(
+            orchard::circuit::composition::witness::NonIdentityPallasPoint::transmission_key(
+                address,
+            ),
+        )
+    }
+    #[cfg(feature = "lrz-orchard")]
+    {
+        *address.pk_d()
     }
 }
