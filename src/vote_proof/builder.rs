@@ -270,6 +270,53 @@ pub struct VoteAuthorityTransition {
     pub proposal_authority_new: u64,
 }
 
+/// Public values of one vote, recomputed without a proof.
+///
+/// Every field equals the value that [`build_vote_proof_from_delegation`]
+/// returns for the same inputs, in its [`VoteProofBundle`] or its [`Instance`]:
+/// the builder obtains them from the same derivation. None of them depends on
+/// the vote commitment tree witness or on `alpha_v`, so anyone who holds the
+/// hotkey spending key can recompute a vote and compare it with the leaves of
+/// the vote commitment tree and the nullifiers on the vote chain.
+#[derive(Debug, Clone)]
+pub struct VoteValues {
+    /// VAN transition of the vote: `vote_authority_note_new` is the VAN leaf
+    /// the vote appends to the vote commitment tree.
+    pub transition: VoteAuthorityTransition,
+    /// Nullifier of the consumed VAN (`Instance::van_nullifier`).
+    pub van_nullifier: pallas::Base,
+    /// Vote commitment (`Instance::vote_commitment`), the vote's tree leaf.
+    pub vote_commitment: pallas::Base,
+    /// Poseidon hash of the 16 blinded share commitments.
+    pub shares_hash: pallas::Base,
+    /// Per-share blind factors.
+    pub share_blinds: [pallas::Base; 16],
+    /// Per-share Poseidon commitments.
+    pub share_comms: [pallas::Base; 16],
+    /// El Gamal encrypted shares, with their plaintexts and randomness.
+    pub encrypted_shares: [EncryptedShareOutput; 16],
+}
+
+/// Everything the vote proof builder derives before proving: the public
+/// [`VoteValues`] plus the private witnesses the circuit needs.
+struct VoteWitnesses {
+    values: VoteValues,
+    ea_pk_x: pallas::Base,
+    ea_pk_y: pallas::Base,
+    vsk: pallas::Scalar,
+    vsk_nk: pallas::Base,
+    rivk_v: pallas::Scalar,
+    vpk_g_d_affine: pallas::Affine,
+    vpk_pk_d_affine: pallas::Affine,
+    num_ballots_base: pallas::Base,
+    shares_base: [pallas::Base; 16],
+    enc_c1_x: [pallas::Base; 16],
+    enc_c2_x: [pallas::Base; 16],
+    enc_c1_y: [pallas::Base; 16],
+    enc_c2_y: [pallas::Base; 16],
+    share_randomness: [pallas::Base; 16],
+}
+
 /// Errors that can occur during vote proof construction.
 #[derive(Debug)]
 pub enum VoteProofBuildError {
@@ -623,78 +670,57 @@ fn deterministic_shuffle(
     }
 }
 
-/// Build a real vote proof (ZKP #2) from delegation key material.
+/// Recomputes the public values of a vote without generating a proof.
 ///
-/// This function constructs the full vote proof circuit, computes all
-/// public inputs, and generates a Halo2 proof.
+/// Takes the inputs of [`build_vote_proof_from_delegation`] except the
+/// proving-only ones (the vote commitment tree path and position, the anchor
+/// height and `alpha_v`) and returns the VAN transition, the VAN nullifier,
+/// the vote commitment, the share blinds and the encrypted shares that the
+/// builder would put in a proof. Both share layouts are supported through
+/// `single_share`. The builder calls the same derivation, so the values are
+/// identical by construction.
 ///
-/// # Arguments
-///
-/// * `sk` - The SpendingKey used during delegation (ZKP #1).
-/// * `address_index` - The diversifier index of the output recipient
-///   address used in delegation (typically 1).
-/// * `total_note_value` - Sum of delegated note values in raw zatoshi (e.g. 15_000_000).
-///   Internally converted to ballot count via floor-division by BALLOT_DIVISOR
-///   (the delegation circuit's condition 8 constrains this relation; see the
-///   delegation README §8 for the precise proven statement).
-/// * `van_comm_rand` - The blinding factor used for the VAN in delegation.
-/// * `voting_round_id` - The active governance round identifier (Pallas base
-///   field element). The caller must authenticate it from the round
-///   announcement.
-/// * `vote_comm_tree_path` - Merkle authentication path (24 siblings) for
-///   the VAN in the vote commitment tree.
-/// * `vote_comm_tree_position` - Leaf position of the VAN in the tree.
-/// * `anchor_height` - Caller-authenticated chain height used by the verifier
-///   or chain to source the vote commitment tree root. The circuit carries this
-///   as a public input but does not derive or constrain the height itself.
-/// * `proposal_id` - Which proposal to vote on (1-indexed, must be in [1, 50]).
-///   The builder checks only this circuit-supported range; the caller must
-///   ensure the proposal is active for `voting_round_id`.
-/// * `vote_decision` - The voter's choice.
-/// * `ea_pk` - Election authority public key (Pallas affine point). The caller
-///   must authenticate this against the active round's governance announcement;
-///   the builder and circuit only prove encryption under the supplied key.
-/// * `alpha_v` - Spend auth randomizer for the voting hotkey. The caller
-///   retains this to sign the sighash with `rsk_v = ask_v.randomize(&alpha_v)`.
-///
-/// # Caller contract
-///
-/// `alpha_v` is a secret, one-time spend-auth randomizer and MUST be drawn
-/// from a CSPRNG such as `OsRng` for each vote proof. `van_comm_rand` is the
-/// secret VAN commitment blinding factor originally used by
-/// `delegation::build_delegation_bundle`; pass the retained value unchanged.
-/// `voting_round_id`, `anchor_height`, `proposal_id`, `ea_pk`, and the vote
-/// commitment tree witness are authenticated session parameters: the builder
-/// constrains proofs to the supplied values but cannot prove they came from the
-/// intended chain state or governance announcement.
-///
-/// El Gamal encryption randomness (`r_i`) and share blind factors (`blind_i`)
-/// are derived deterministically from `sk`, `voting_round_id`, `proposal_id`,
-/// `vote_authority_note_old`, and each share's index via a Blake2b-512 PRF.
-/// Including the VAN commitment prevents nonce reuse when the same user has
-/// multiple VANs (from >5 notes in Phase 1) voting on the same proposal.
-/// Standard and single-share layouts use distinct El Gamal PRF domains so
-/// rebuilding the same vote in a different layout cannot reuse a nonce.
-/// This allows the client to re-derive the same secrets after a crash without
-/// persisting them.
-///
-/// **Expensive**: K=11 proof generation should run in release mode.
-pub fn build_vote_proof_from_delegation(
+/// Costs 16 El Gamal encryptions and a few Poseidon hashes: cheap enough to
+/// call for every proposal and option of a round when auditing a vote.
+pub fn derive_vote_values(
     sk: &SpendingKey,
     address_index: u32,
     total_note_value: u64,
     van_comm_rand: pallas::Base,
     voting_round_id: pallas::Base,
-    vote_comm_tree_path: [pallas::Base; VOTE_COMM_TREE_DEPTH],
-    vote_comm_tree_position: u32,
-    anchor_height: u32,
     proposal_id: u64,
     vote_decision: u64,
     ea_pk: pallas::Affine,
-    alpha_v: pallas::Scalar,
+    proposal_authority_old: u64,
+    single_share: bool,
+) -> Result<VoteValues, VoteProofBuildError> {
+    derive_vote_witnesses(
+        sk,
+        address_index,
+        total_note_value,
+        van_comm_rand,
+        voting_round_id,
+        proposal_id,
+        vote_decision,
+        ea_pk,
+        proposal_authority_old,
+        single_share,
+    )
+    .map(|witnesses| witnesses.values)
+}
+
+fn derive_vote_witnesses(
+    sk: &SpendingKey,
+    address_index: u32,
+    total_note_value: u64,
+    van_comm_rand: pallas::Base,
+    voting_round_id: pallas::Base,
+    proposal_id: u64,
+    vote_decision: u64,
+    ea_pk: pallas::Affine,
     proposal_authority_old_u64: u64,
     single_share: bool,
-) -> Result<VoteProofBundle, VoteProofBuildError> {
+) -> Result<VoteWitnesses, VoteProofBuildError> {
     let proposal_authority_new_u64 =
         next_proposal_authority(proposal_authority_old_u64, proposal_id)?;
 
@@ -724,52 +750,6 @@ pub fn build_vote_proof_from_delegation(
     let vpk_g_d_x = *vpk_g_d_coords.x();
     let vpk_pk_d_x = *vpk_pk_d_coords.x();
 
-    // ---- Fast key-chain consistency checks (instant, no circuit) ----
-    {
-        use crate::encoding::byte_bits;
-        use core::iter;
-        use voting_crypto_deps::composition::{COMMIT_IVK_PERSONALIZATION, L_ORCHARD_BASE};
-        use voting_crypto_deps::halo2_gadgets::sinsemilla::primitives::CommitDomain;
-
-        // Check 1: [vsk] * SpendAuthG must match the ak from the FullViewingKey.
-        let ak_from_vsk = (spend_auth_g_affine() * vsk).to_affine();
-        let fvk_bytes = fvk.to_bytes();
-        let ak_from_fvk_bytes: [u8; 32] = fvk_bytes[0..32].try_into().unwrap();
-        let ak_from_fvk: pallas::Affine = {
-            let opt: Option<pallas::Point> = pallas::Point::from_bytes(&ak_from_fvk_bytes).into();
-            opt.expect("ak from fvk must be a valid point").to_affine()
-        };
-        assert_eq!(
-            ak_from_vsk, ak_from_fvk,
-            "extract_vsk bug: [vsk]*SpendAuthG != ak from FullViewingKey"
-        );
-
-        // Check 2: CommitIvk(ak_x, nk, rivk) must produce an ivk where [ivk]*g_d == pk_d.
-        let ak_from_vsk_coords = pallas_coordinates(ak_from_vsk)
-            .expect("valid Orchard spending keys have nonzero spend authorizing keys");
-        let ak_x = *ak_from_vsk_coords.x();
-        let domain = CommitDomain::new(COMMIT_IVK_PERSONALIZATION);
-        let ivk = domain
-            .short_commit(
-                iter::empty()
-                    .chain(byte_bits(ak_x.to_repr()).take(L_ORCHARD_BASE))
-                    .chain(byte_bits(vsk_nk.to_repr()).take(L_ORCHARD_BASE)),
-                &rivk_v,
-            )
-            .expect("CommitIvk must not produce bottom");
-        let ivk_scalar = base_to_scalar(ivk).expect("ivk must be convertible to scalar");
-        let pk_d_derived = (*vpk_g_d * ivk_scalar).to_affine();
-        assert_eq!(
-            pk_d_derived, vpk_pk_d_affine,
-            "CommitIvk chain mismatch: [ivk]*g_d != pk_d from address"
-        );
-    }
-
-    // ---- Proposal authority ----
-
-    let proposal_authority_old = pallas::Base::from(proposal_authority_old_u64);
-    let one_shifted = pallas::Base::from(1u64 << proposal_id);
-
     // ---- Ballot scaling (must match ZKP #1's BALLOT_DIVISOR) ----
 
     let num_ballots = total_note_value / BALLOT_DIVISOR;
@@ -795,8 +775,6 @@ pub fn build_vote_proof_from_delegation(
     let vote_authority_note_old = transition.vote_authority_note_old;
 
     let van_nullifier = van_nullifier_hash(vsk_nk, voting_round_id, vote_authority_note_old);
-
-    let vote_authority_note_new = transition.vote_authority_note_new;
 
     // ---- Shares (denomination-based split of num_ballots into 16 parts) ----
     // Each share must be in [0, 2^30) for the range check.
@@ -910,15 +888,6 @@ pub fn build_vote_proof_from_delegation(
     });
     let shares_hash_val = shares_hash(share_blinds, enc_c1_x, enc_c2_x, enc_c1_y, enc_c2_y);
 
-    // ---- Condition 4: r_vpk = ak + [alpha_v] * G = [vsk + alpha_v] * G ----
-    // alpha_v is now provided by the caller so they can sign with rsk_v.
-    let r_vpk = (spend_auth_g_affine() * (vsk + alpha_v)).to_affine();
-    let r_vpk_coords =
-        pallas_coordinates(r_vpk).ok_or(VoteProofBuildError::InvalidRandomizedVotingPublicKey)?;
-    let r_vpk_x = *r_vpk_coords.x();
-    let r_vpk_y = *r_vpk_coords.y();
-    let r_vpk_bytes: [u8; 32] = r_vpk.to_bytes();
-
     // ---- Vote commitment ----
 
     let proposal_id_base = pallas::Base::from(proposal_id);
@@ -929,6 +898,204 @@ pub fn build_vote_proof_from_delegation(
         proposal_id_base,
         vote_decision_base,
     );
+
+    Ok(VoteWitnesses {
+        values: VoteValues {
+            transition,
+            van_nullifier,
+            vote_commitment,
+            shares_hash: shares_hash_val,
+            share_blinds,
+            share_comms,
+            encrypted_shares: enc_share_outputs,
+        },
+        ea_pk_x,
+        ea_pk_y,
+        vsk,
+        vsk_nk,
+        rivk_v,
+        vpk_g_d_affine,
+        vpk_pk_d_affine,
+        num_ballots_base,
+        shares_base,
+        enc_c1_x,
+        enc_c2_x,
+        enc_c1_y,
+        enc_c2_y,
+        share_randomness,
+    })
+}
+
+/// Build a real vote proof (ZKP #2) from delegation key material.
+///
+/// This function constructs the full vote proof circuit, computes all
+/// public inputs, and generates a Halo2 proof.
+///
+/// # Arguments
+///
+/// * `sk` - The SpendingKey used during delegation (ZKP #1).
+/// * `address_index` - The diversifier index of the output recipient
+///   address used in delegation (typically 1).
+/// * `total_note_value` - Sum of delegated note values in raw zatoshi (e.g. 15_000_000).
+///   Internally converted to ballot count via floor-division by BALLOT_DIVISOR
+///   (the delegation circuit's condition 8 constrains this relation; see the
+///   delegation README §8 for the precise proven statement).
+/// * `van_comm_rand` - The blinding factor used for the VAN in delegation.
+/// * `voting_round_id` - The active governance round identifier (Pallas base
+///   field element). The caller must authenticate it from the round
+///   announcement.
+/// * `vote_comm_tree_path` - Merkle authentication path (24 siblings) for
+///   the VAN in the vote commitment tree.
+/// * `vote_comm_tree_position` - Leaf position of the VAN in the tree.
+/// * `anchor_height` - Caller-authenticated chain height used by the verifier
+///   or chain to source the vote commitment tree root. The circuit carries this
+///   as a public input but does not derive or constrain the height itself.
+/// * `proposal_id` - Which proposal to vote on (1-indexed, must be in [1, 50]).
+///   The builder checks only this circuit-supported range; the caller must
+///   ensure the proposal is active for `voting_round_id`.
+/// * `vote_decision` - The voter's choice.
+/// * `ea_pk` - Election authority public key (Pallas affine point). The caller
+///   must authenticate this against the active round's governance announcement;
+///   the builder and circuit only prove encryption under the supplied key.
+/// * `alpha_v` - Spend auth randomizer for the voting hotkey. The caller
+///   retains this to sign the sighash with `rsk_v = ask_v.randomize(&alpha_v)`.
+///
+/// # Caller contract
+///
+/// `alpha_v` is a secret, one-time spend-auth randomizer and MUST be drawn
+/// from a CSPRNG such as `OsRng` for each vote proof. `van_comm_rand` is the
+/// secret VAN commitment blinding factor originally used by
+/// `delegation::build_delegation_bundle`; pass the retained value unchanged.
+/// `voting_round_id`, `anchor_height`, `proposal_id`, `ea_pk`, and the vote
+/// commitment tree witness are authenticated session parameters: the builder
+/// constrains proofs to the supplied values but cannot prove they came from the
+/// intended chain state or governance announcement.
+///
+/// El Gamal encryption randomness (`r_i`) and share blind factors (`blind_i`)
+/// are derived deterministically from `sk`, `voting_round_id`, `proposal_id`,
+/// `vote_authority_note_old`, and each share's index via a Blake2b-512 PRF.
+/// Including the VAN commitment prevents nonce reuse when the same user has
+/// multiple VANs (from >5 notes in Phase 1) voting on the same proposal.
+/// Standard and single-share layouts use distinct El Gamal PRF domains so
+/// rebuilding the same vote in a different layout cannot reuse a nonce.
+/// This allows the client to re-derive the same secrets after a crash without
+/// persisting them.
+///
+/// **Expensive**: K=11 proof generation should run in release mode.
+pub fn build_vote_proof_from_delegation(
+    sk: &SpendingKey,
+    address_index: u32,
+    total_note_value: u64,
+    van_comm_rand: pallas::Base,
+    voting_round_id: pallas::Base,
+    vote_comm_tree_path: [pallas::Base; VOTE_COMM_TREE_DEPTH],
+    vote_comm_tree_position: u32,
+    anchor_height: u32,
+    proposal_id: u64,
+    vote_decision: u64,
+    ea_pk: pallas::Affine,
+    alpha_v: pallas::Scalar,
+    proposal_authority_old_u64: u64,
+    single_share: bool,
+) -> Result<VoteProofBundle, VoteProofBuildError> {
+    let VoteWitnesses {
+        values,
+        ea_pk_x,
+        ea_pk_y,
+        vsk,
+        vsk_nk,
+        rivk_v,
+        vpk_g_d_affine,
+        vpk_pk_d_affine,
+        num_ballots_base,
+        shares_base,
+        enc_c1_x,
+        enc_c2_x,
+        enc_c1_y,
+        enc_c2_y,
+        share_randomness,
+    } = derive_vote_witnesses(
+        sk,
+        address_index,
+        total_note_value,
+        van_comm_rand,
+        voting_round_id,
+        proposal_id,
+        vote_decision,
+        ea_pk,
+        proposal_authority_old_u64,
+        single_share,
+    )?;
+    let VoteValues {
+        transition,
+        van_nullifier,
+        vote_commitment,
+        shares_hash: shares_hash_val,
+        share_blinds,
+        share_comms,
+        encrypted_shares: enc_share_outputs,
+    } = values;
+    let vote_authority_note_old = transition.vote_authority_note_old;
+    let vote_authority_note_new = transition.vote_authority_note_new;
+    let fvk: FullViewingKey = sk.into();
+
+    // ---- Fast key-chain consistency checks (instant, no circuit) ----
+    {
+        use crate::encoding::byte_bits;
+        use core::iter;
+        use voting_crypto_deps::composition::{COMMIT_IVK_PERSONALIZATION, L_ORCHARD_BASE};
+        use voting_crypto_deps::halo2_gadgets::sinsemilla::primitives::CommitDomain;
+
+        // Check 1: [vsk] * SpendAuthG must match the ak from the FullViewingKey.
+        let ak_from_vsk = (spend_auth_g_affine() * vsk).to_affine();
+        let fvk_bytes = fvk.to_bytes();
+        let ak_from_fvk_bytes: [u8; 32] = fvk_bytes[0..32].try_into().unwrap();
+        let ak_from_fvk: pallas::Affine = {
+            let opt: Option<pallas::Point> = pallas::Point::from_bytes(&ak_from_fvk_bytes).into();
+            opt.expect("ak from fvk must be a valid point").to_affine()
+        };
+        assert_eq!(
+            ak_from_vsk, ak_from_fvk,
+            "extract_vsk bug: [vsk]*SpendAuthG != ak from FullViewingKey"
+        );
+
+        // Check 2: CommitIvk(ak_x, nk, rivk) must produce an ivk where [ivk]*g_d == pk_d.
+        let ak_from_vsk_coords = pallas_coordinates(ak_from_vsk)
+            .expect("valid Orchard spending keys have nonzero spend authorizing keys");
+        let ak_x = *ak_from_vsk_coords.x();
+        let domain = CommitDomain::new(COMMIT_IVK_PERSONALIZATION);
+        let ivk = domain
+            .short_commit(
+                iter::empty()
+                    .chain(byte_bits(ak_x.to_repr()).take(L_ORCHARD_BASE))
+                    .chain(byte_bits(vsk_nk.to_repr()).take(L_ORCHARD_BASE)),
+                &rivk_v,
+            )
+            .expect("CommitIvk must not produce bottom");
+        let ivk_scalar = base_to_scalar(ivk).expect("ivk must be convertible to scalar");
+        let pk_d_derived = (vpk_g_d_affine * ivk_scalar).to_affine();
+        assert_eq!(
+            pk_d_derived, vpk_pk_d_affine,
+            "CommitIvk chain mismatch: [ivk]*g_d != pk_d from address"
+        );
+    }
+
+    // ---- Proposal authority ----
+
+    let proposal_authority_old = pallas::Base::from(proposal_authority_old_u64);
+    let one_shifted = pallas::Base::from(1u64 << proposal_id);
+
+    // ---- Condition 4: r_vpk = ak + [alpha_v] * G = [vsk + alpha_v] * G ----
+    // alpha_v is now provided by the caller so they can sign with rsk_v.
+    let r_vpk = (spend_auth_g_affine() * (vsk + alpha_v)).to_affine();
+    let r_vpk_coords =
+        pallas_coordinates(r_vpk).ok_or(VoteProofBuildError::InvalidRandomizedVotingPublicKey)?;
+    let r_vpk_x = *r_vpk_coords.x();
+    let r_vpk_y = *r_vpk_coords.y();
+    let r_vpk_bytes: [u8; 32] = r_vpk.to_bytes();
+
+    let proposal_id_base = pallas::Base::from(proposal_id);
+    let vote_decision_base = pallas::Base::from(vote_decision);
 
     // ---- Vote commitment tree root (from auth path) ----
     // Recompute the root from the leaf + auth path to set as public input.
@@ -1046,6 +1213,162 @@ mod tests {
                 0xc1, 0xaf, 0x89, 0x35, 0x8a, 0x96, 0xe0, 0x2c,
             ]
         );
+    }
+
+    fn base_from_hex(hex: &str) -> pallas::Base {
+        pallas::Base::from_repr(bytes_from_hex(hex)).expect("canonical field element")
+    }
+
+    fn bytes_from_hex(hex: &str) -> [u8; 32] {
+        core::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    /// Values printed by `build_vote_proof_from_delegation` at ebb6747, before
+    /// the derivation was split out of it, for sk = [0x42; 32], address index
+    /// 1, 9999 ballots, van_comm_rand 0xDEAD, round 0xCAFE, proposal 3,
+    /// decision 2, ea_pk = [42] SpendAuthG and a fresh delegation's authority.
+    /// 9999 ballots fill the nine denomination slots and leave a remainder
+    /// large enough for the PRF-weighted split.
+    #[test]
+    fn derive_vote_values_matches_frozen_builder_vectors() {
+        struct Expected {
+            single_share: bool,
+            vote_commitment: &'static str,
+            shares_hash: &'static str,
+            shares: [u64; NUM_SHARES],
+            c1_first: &'static str,
+            c2_last: &'static str,
+        }
+        let van_nullifier =
+            base_from_hex("d114f1ad5da20ad990164cc0d566bce11d2c575f81d51692c15dfeb2dab58732");
+        let van_new =
+            base_from_hex("a123114279931de182ba5baededf580e47d76e8c80e0ce308d62c66a39cfe017");
+        let blind_first =
+            base_from_hex("898cdcfa0831e8523027f0d8746e6e309299c908f113f82522074b061cd87f07");
+        let cases = [
+            Expected {
+                single_share: false,
+                vote_commitment: "4fa565f936b0fae81482d4b362605f1bace5faa24a829fbcf34e075e3ecfeb11",
+                shares_hash: "9d4729af6c3be8a0e77c4d62526ffce5dd5052008579438d63ba660af8e1501d",
+                shares: [
+                    1000, 1000, 1000, 1000, 1000, 1000, 85, 32, 1000, 1000, 150, 1000, 184, 234,
+                    209, 105,
+                ],
+                c1_first: "0c161a2a5551859b41a6da2a9df7f984b9db2b1705f7645b15cc973186a7b20a",
+                c2_last: "641185c20bbb559b59e2c5f8877d56bd4278878a5f618e45b1d8c877527bb11e",
+            },
+            Expected {
+                single_share: true,
+                vote_commitment: "3154d87e292ad362e2ed80232b8c31e5146f7246a9cdc22d9fb5596dd817241b",
+                shares_hash: "11672248d7561dcd7214294ec694094ee688e6ea7c77c3aa7496faa78d282318",
+                shares: [9999, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                c1_first: "6f5ef54f97dcf0a2506a496de65e1459cbf559eabe687df64d9c27bf0ab5792e",
+                c2_last: "9f5020caf846109c657a9b7b59be7a974e497b8dfd0b6786b6e8ead0d560db1f",
+            },
+        ];
+        let ea_pk = (spend_auth_g_affine() * pallas::Scalar::from(42u64)).to_affine();
+
+        for case in cases {
+            let values = derive_vote_values(
+                &test_sk(),
+                1,
+                9999 * BALLOT_DIVISOR,
+                test_van(),
+                test_round_id(),
+                3,
+                2,
+                ea_pk,
+                MAX_PROPOSAL_AUTHORITY,
+                case.single_share,
+            )
+            .expect("valid vote inputs");
+
+            assert_eq!(values.van_nullifier, van_nullifier);
+            assert_eq!(values.transition.vote_authority_note_new, van_new);
+            assert_eq!(
+                values.transition.proposal_authority_new,
+                MAX_PROPOSAL_AUTHORITY - (1 << 3)
+            );
+            assert_eq!(values.vote_commitment, base_from_hex(case.vote_commitment));
+            assert_eq!(values.shares_hash, base_from_hex(case.shares_hash));
+            assert_eq!(values.share_blinds[0], blind_first);
+            assert_eq!(
+                values
+                    .encrypted_shares
+                    .each_ref()
+                    .map(|share| share.plaintext_value),
+                case.shares
+            );
+            assert_eq!(values.encrypted_shares[0].c1, bytes_from_hex(case.c1_first));
+            assert_eq!(values.encrypted_shares[15].c2, bytes_from_hex(case.c2_last));
+        }
+    }
+
+    #[test]
+    fn derive_vote_values_only_commitment_depends_on_decision() {
+        let ea_pk = (spend_auth_g_affine() * pallas::Scalar::from(42u64)).to_affine();
+        let derive = |vote_decision| {
+            derive_vote_values(
+                &test_sk(),
+                1,
+                9999 * BALLOT_DIVISOR,
+                test_van(),
+                test_round_id(),
+                3,
+                vote_decision,
+                ea_pk,
+                MAX_PROPOSAL_AUTHORITY,
+                false,
+            )
+            .expect("valid vote inputs")
+        };
+        let (yes, no) = (derive(1), derive(2));
+
+        assert_ne!(yes.vote_commitment, no.vote_commitment);
+        assert_eq!(yes.van_nullifier, no.van_nullifier);
+        assert_eq!(yes.transition, no.transition);
+        assert_eq!(yes.shares_hash, no.shares_hash);
+    }
+
+    #[test]
+    fn derive_vote_values_rejects_what_the_builder_rejects() {
+        let sk = test_sk();
+        let ea_pk = (spend_auth_g_affine() * pallas::Scalar::from(42u64)).to_affine();
+        let derive = |proposal_id, ea_pk, proposal_authority_old| {
+            derive_vote_values(
+                &sk,
+                1,
+                BALLOT_DIVISOR,
+                test_van(),
+                test_round_id(),
+                proposal_id,
+                1,
+                ea_pk,
+                proposal_authority_old,
+                true,
+            )
+            .expect_err("invalid vote inputs")
+        };
+
+        assert!(matches!(
+            derive(0, ea_pk, MAX_PROPOSAL_AUTHORITY),
+            VoteProofBuildError::InvalidProposalId(0)
+        ));
+        assert!(matches!(
+            derive(
+                1,
+                pallas::Point::identity().to_affine(),
+                MAX_PROPOSAL_AUTHORITY
+            ),
+            VoteProofBuildError::InvalidElectionPublicKey
+        ));
+        assert!(matches!(
+            derive(2, ea_pk, 65531),
+            VoteProofBuildError::ProposalAuthorityConsumed {
+                proposal_id: 2,
+                proposal_authority: 65531
+            }
+        ));
     }
 
     #[test]

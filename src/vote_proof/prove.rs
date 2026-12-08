@@ -374,6 +374,113 @@ mod tests {
         assert!(verify_vote_proof(&bundle.proof, &wrong_round).is_err());
     }
 
+    /// The values `derive_vote_values` recomputes are the public inputs of a
+    /// real, verified vote proof, for both share layouts. The share blinds and
+    /// ciphertexts are checked through the proven vote commitment: they hash
+    /// to the shares hash it binds.
+    #[test]
+    #[ignore = "expensive end-to-end proof generation; run with --ignored when touching verification"]
+    fn derive_vote_values_matches_vote_proof() {
+        use crate::gadgets::{elgamal::spend_auth_g_affine, vote_commitment::vote_commitment_hash};
+        use crate::group::{Curve, GroupEncoding};
+        use crate::shares_hash::shares_hash;
+        use crate::vote_proof::{build_vote_proof_from_delegation, derive_vote_values};
+        use voting_crypto_deps::orchard::keys::SpendingKey;
+        use voting_crypto_deps::pasta_curves::arithmetic::CurveAffine;
+
+        let sk = SpendingKey::from_bytes([0x42; 32]).expect("valid test spending key");
+        let ea_pk = (spend_auth_g_affine() * pallas::Scalar::from(42u64)).to_affine();
+        let total_note_value = 9999 * crate::params::BALLOT_DIVISOR;
+        let van_comm_rand = pallas::Base::from(0xDEAD_u64);
+        let voting_round_id = pallas::Base::from(0xCAFE_u64);
+        let (proposal_id, vote_decision) = (3, 2);
+        let proposal_authority_old = crate::params::MAX_PROPOSAL_AUTHORITY;
+
+        for single_share in [false, true] {
+            let values = derive_vote_values(
+                &sk,
+                1,
+                total_note_value,
+                van_comm_rand,
+                voting_round_id,
+                proposal_id,
+                vote_decision,
+                ea_pk,
+                proposal_authority_old,
+                single_share,
+            )
+            .expect("valid vote inputs");
+            let bundle = build_vote_proof_from_delegation(
+                &sk,
+                1,
+                total_note_value,
+                van_comm_rand,
+                voting_round_id,
+                [pallas::Base::zero(); crate::params::VOTE_COMM_TREE_DEPTH],
+                0,
+                123,
+                proposal_id,
+                vote_decision,
+                ea_pk,
+                pallas::Scalar::from(7u64),
+                proposal_authority_old,
+                single_share,
+            )
+            .expect("vote proof builder should produce a valid proof");
+            verify_vote_proof(&bundle.proof, &bundle.instance)
+                .expect("the builder's proof verifies");
+
+            assert_eq!(values.van_nullifier, bundle.instance.van_nullifier);
+            assert_eq!(
+                values.transition.vote_authority_note_new,
+                bundle.instance.vote_authority_note_new
+            );
+            assert_eq!(values.vote_commitment, bundle.instance.vote_commitment);
+            assert_eq!(values.shares_hash, bundle.shares_hash);
+            assert_eq!(values.share_blinds, bundle.share_blinds);
+            assert_eq!(values.share_comms, bundle.share_comms);
+            for (derived, proven) in values.encrypted_shares.iter().zip(&bundle.encrypted_shares) {
+                assert_eq!(derived.c1, proven.c1);
+                assert_eq!(derived.c2, proven.c2);
+                assert_eq!(derived.plaintext_value, proven.plaintext_value);
+                assert_eq!(derived.randomness, proven.randomness);
+            }
+
+            let coordinates = |bytes: &[u8; 32]| {
+                let point: Option<pallas::Affine> = pallas::Affine::from_bytes(bytes).into();
+                let coordinates: Option<
+                    voting_crypto_deps::pasta_curves::arithmetic::Coordinates<pallas::Affine>,
+                > = point.expect("valid share point").coordinates().into();
+                let coordinates = coordinates.expect("share point is not the identity");
+                (*coordinates.x(), *coordinates.y())
+            };
+            let c1 = values
+                .encrypted_shares
+                .each_ref()
+                .map(|share| coordinates(&share.c1));
+            let c2 = values
+                .encrypted_shares
+                .each_ref()
+                .map(|share| coordinates(&share.c2));
+            let recomputed_shares_hash = shares_hash(
+                values.share_blinds,
+                c1.map(|(x, _)| x),
+                c2.map(|(x, _)| x),
+                c1.map(|(_, y)| y),
+                c2.map(|(_, y)| y),
+            );
+            assert_eq!(
+                vote_commitment_hash(
+                    voting_round_id,
+                    recomputed_shares_hash,
+                    pallas::Base::from(proposal_id),
+                    pallas::Base::from(vote_decision),
+                ),
+                bundle.instance.vote_commitment
+            );
+        }
+    }
+
     #[test]
     fn prepare_vote_proof_proving_signature_returns_result() {
         let _: fn() -> Result<bool, ProveError> = prepare_vote_proof_proving;

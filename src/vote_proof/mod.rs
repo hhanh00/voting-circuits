@@ -23,8 +23,8 @@ mod gadgets;
 mod prove;
 
 pub use builder::{
-    build_vote_proof_from_delegation, derive_vote_authority_transition, EncryptedShareOutput,
-    VoteAuthorityTransition, VoteProofBundle,
+    build_vote_proof_from_delegation, derive_vote_authority_transition, derive_vote_values,
+    EncryptedShareOutput, VoteAuthorityTransition, VoteProofBundle, VoteValues,
 };
 pub use circuit::{Circuit, Instance, K};
 pub use prove::{
