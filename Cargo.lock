@@ -499,6 +499,7 @@ checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 [[package]]
 name = "equihash"
 version = "0.3.1"
+source = "git+https://github.com/zcash-shielded-assets/librustzcash.git?rev=feeba3d9fb3af6aa79679d024ea557c692ae351e#feeba3d9fb3af6aa79679d024ea557c692ae351e"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -1044,6 +1045,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 [[package]]
 name = "orchard"
 version = "0.17.0-pre.0"
+source = "git+https://github.com/zcash-shielded-assets/orchard.git?rev=9ffda1b912ab6070debd49304ccf660f3f373628#9ffda1b912ab6070debd49304ccf660f3f373628"
 dependencies = [
  "aes",
  "bitvec",
@@ -1407,6 +1409,7 @@ dependencies = [
 [[package]]
 name = "sapling-crypto"
 version = "0.10.0-pre.0"
+source = "git+https://github.com/zcash-shielded-assets/sapling-crypto.git?rev=595a9aea7804951ada3a433e829e58661def9347#595a9aea7804951ada3a433e829e58661def9347"
 dependencies = [
  "aes",
  "bitvec",
@@ -2374,6 +2377,7 @@ dependencies = [
 [[package]]
 name = "zcash_encoding"
 version = "0.6.0-pre.0"
+source = "git+https://github.com/zcash-shielded-assets/librustzcash.git?rev=feeba3d9fb3af6aa79679d024ea557c692ae351e#feeba3d9fb3af6aa79679d024ea557c692ae351e"
 dependencies = [
  "corez",
  "hex",
@@ -2395,6 +2399,7 @@ dependencies = [
 [[package]]
 name = "zcash_primitives"
 version = "0.32.0-pre.0"
+source = "git+https://github.com/zcash-shielded-assets/librustzcash.git?rev=feeba3d9fb3af6aa79679d024ea557c692ae351e#feeba3d9fb3af6aa79679d024ea557c692ae351e"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -2421,6 +2426,7 @@ dependencies = [
 [[package]]
 name = "zcash_protocol"
 version = "0.12.0-pre.1"
+source = "git+https://github.com/zcash-shielded-assets/librustzcash.git?rev=feeba3d9fb3af6aa79679d024ea557c692ae351e#feeba3d9fb3af6aa79679d024ea557c692ae351e"
 dependencies = [
  "corez",
  "hex",
@@ -2453,6 +2459,7 @@ dependencies = [
 [[package]]
 name = "zcash_transparent"
 version = "0.13.0-pre.0"
+source = "git+https://github.com/zcash-shielded-assets/librustzcash.git?rev=feeba3d9fb3af6aa79679d024ea557c692ae351e#feeba3d9fb3af6aa79679d024ea557c692ae351e"
 dependencies = [
  "bip32",
  "corez",
